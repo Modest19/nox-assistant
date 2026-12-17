@@ -1,6 +1,7 @@
 """Pure command routing. New intents can be added here without changing the UI."""
 from dataclasses import dataclass
 import re
+from difflib import SequenceMatcher
 import time
 
 @dataclass(frozen=True)
@@ -194,10 +195,60 @@ def route(raw, custom_aliases=()):
     if q:return Intent('ask_scope',q[1])
     return old if old.action=='unknown_app' else Intent('unknown')
 
+APP_NAMES={'youtube':'YouTube', 'google':'Google', 'calculator':'калькулятор', 'notepad':'блокнот',
+           'explorer':'проводник','browser':'браузер','settings':'настройки','taskmgr':'диспетчер задач',
+           'downloads':'загрузки','documents':'документы','desktop':'рабочий стол','paint':'Paint'}
+
+def speech_alternatives(result):
+    """Support plain and N-best Vosk JSON outputs without relying on uncalibrated scores."""
+    values=[]
+    if isinstance(result,dict):
+        for alt in result.get('alternatives',[]):
+            if isinstance(alt,dict) and isinstance(alt.get('text'),str) and alt['text'].strip():
+                values.append(alt['text'].strip())
+        if not values and isinstance(result.get('text'),str) and result['text'].strip():
+            values.append(result['text'].strip())
+    return tuple(dict.fromkeys(values))
+
+def grammar_phrases():
+    # A compact, second-pass vocabulary for the known application names.
+    aliases=('ютуб','ютюб','ютьюб','ю туб','гугл','браузер','калькулятор','блокнот','проводник','настройки',
+             'диспетчер задач','загрузки','документы','рабочий стол','паинт')
+    phrases=[f'{verb} {name}' for verb in ('открой','включи','запусти','открыть','покажи') for name in aliases]
+    phrases+=['зайди на ютуб','зайди в гугл','перейди на ютуб','открой сайт ютуб','включи мне ютуб']
+    return tuple(phrases)+tuple('нокс '+p for p in phrases)+('[unk]',)
+
+def speech_proposal(text,alternatives=(),grammar='',custom_aliases=()):
+    """Suggest, never execute, a known app if a spoken open command was uncertain."""
+    initial=route(text,custom_aliases)
+    if initial.action!='unknown_app':return None
+    if not re.fullmatch(OPEN+r' .+',clean_command(text)):return None
+    possible=set()
+    # User-reported confusion: suggest, never silently map.
+    known_confusions={'топ':'youtube','ютоп':'youtube','ю топ':'youtube','ю туп':'youtube','ютуп':'youtube'}
+    if initial.value in known_confusions:possible.add(known_confusions[initial.value])
+    for candidate in alternatives:
+        if not candidate or '[unk]' in candidate or any(word in clean_command(candidate).split() for word in ('не','нет')):continue
+        parsed=route(candidate,custom_aliases)
+        if parsed.action=='app' and parsed.value in APP_NAMES:possible.add(parsed.value)
+    # Constrained output alone can hallucinate; require similar names or independent evidence.
+    if grammar and '[unk]' not in grammar and not any(word in clean_command(grammar).split() for word in ('не','нет')):
+        parsed=route(grammar,custom_aliases)
+        if parsed.action=='app' and parsed.value in APP_NAMES:
+            candidates=[alias for alias,value in TARGETS.items() if value==parsed.value]
+            if parsed.value in possible or any(SequenceMatcher(None,initial.value,alias).ratio()>=.58 for alias in candidates):
+                possible.add(parsed.value)
+    if len(possible)==1:return Intent('ask_confirm_app',possible.pop())
+    return None
+
 class Conversation:
     """Only explicit clarification turns have context, expiring automatically."""
     def __init__(self,timeout=30):self.timeout=timeout;self.pending=None;self.until=0
     def clear(self):self.pending=None;self.until=0
+    def propose(self,intent,now=None):
+        if intent.action!='ask_confirm_app' or intent.value not in APP_NAMES:raise ValueError('Invalid proposal')
+        self.pending=intent;self.until=(time.monotonic() if now is None else now)+self.timeout
+        return intent
     def handle(self,text,custom_aliases=(),now=None):
         now=time.monotonic() if now is None else now
         s=clean_command(text); intent=route(text,custom_aliases)
@@ -205,7 +256,11 @@ class Conversation:
         self.clear()
         if pending and intent.action not in ('cancel','thanks','greet'):
             action,value=pending.action,pending.value
-            if action=='ask_app' and intent.action=='unknown':
+            if action=='ask_confirm_app':
+                if s in ('да','давай','верно','правильно','ага','угу','да открой','да включи','да это он','именно'):intent=Intent('app',value)
+                elif s in ('нет','неа','отмена','не надо','не нужно','другая программа'):intent=Intent('cancel')
+                elif intent.action=='unknown':intent=pending
+            elif action=='ask_app' and intent.action=='unknown':
                 intent=resolve_app(s,custom_aliases)
             elif action=='ask_timer' and intent.action=='unknown':
                 d=parse_duration(s.removeprefix('на '));intent=Intent('timer',d) if d else Intent('bad_timer')

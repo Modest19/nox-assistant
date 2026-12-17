@@ -1,4 +1,4 @@
-"""Nox 0.4 — offline Windows desktop assistant."""
+"""Nox 0.4.1 — offline Windows desktop assistant."""
 from __future__ import annotations
 import ctypes, datetime as dt, json, os, queue, subprocess, sys, threading, time, traceback, webbrowser, math
 from array import array
@@ -7,18 +7,19 @@ from wake import Segmenter, features, calibrate, matches
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
-from core import Conversation, WakeGate, normalize
+from core import (Conversation, WakeGate, normalize, route, strip_wake, APP_NAMES,
+                  speech_alternatives, grammar_phrases, speech_proposal)
 from urllib.parse import quote_plus
 import updater
+import setup_voice as voices
 from orb import DigitalOrb
 
 BASE=Path(__file__).resolve().parent
 DATA=Path(os.environ.get('LOCALAPPDATA',str(Path.home()))) / 'Nox'
 MODEL=BASE/'models'/'vosk-model-small-ru-0.22'
-VOICE_MODEL=BASE/'models'/'voice'/'ru_RU-dmitri-medium.onnx'
 CONFIG=DATA/'settings.json'
 BG='#101216'; PANEL='#15181d'; PANEL2='#20242b'; FG='#e9e9e7'; MUTED='#a1a1a2'; GOLD='#e0b66b'; GREEN='#8cceaa'; RED='#ee8d86'
-DEFAULT={'mic':False,'voice':True,'custom_apps':{},'autostart':False,'animation':True,'wake_profile':None}
+DEFAULT={'mic':False,'voice':True,'custom_apps':{},'autostart':False,'animation':True,'wake_profile':None,'voice_id':voices.DEFAULT_VOICE}
 HELP=[('Время и состояние','Сколько времени? · Какое сегодня число? · Заряд батареи'),('Программы','Открой калькулятор · Запусти блокнот · Открой YouTube'),('Мультимедиа','Громче · Тише · Выключи звук · Пауза · Следующий трек'),('Таймеры','Таймер на пять минут · Напомни через 10 минут сделать перерыв · Отмени таймеры'),('Поиск','Найди файл механика · Найди на Ютубе музыку · Загугли погоду · Сделай скриншот'),('Управление','Заблокируй компьютер · Отключи микрофон · Покажи команды')]
 KEYS={'volume_up':0xAF,'volume_down':0xAE,'mute_toggle':0xAD,'play_pause':0xB3,'next':0xB0,'previous':0xB1}
 
@@ -28,6 +29,7 @@ def load_config():
         if not isinstance(obj,dict): return DEFAULT.copy()
         cfg=DEFAULT|obj
         if not isinstance(cfg.get('custom_apps'),dict): cfg['custom_apps']={}
+        if cfg.get('voice_id') not in voices.VOICES:cfg['voice_id']=voices.DEFAULT_VOICE
         return cfg
     except (OSError,ValueError): return DEFAULT.copy()
 
@@ -70,23 +72,29 @@ def media(action):
         ctypes.windll.user32.keybd_event(key,0,0,0); ctypes.windll.user32.keybd_event(key,0,2,0)
 
 class Speaker:
-    def __init__(self, events):
-        self.events=events;self.jobs=queue.Queue();self.busy=threading.Event();self.closed=False
+    def __init__(self, events,voice_id=voices.DEFAULT_VOICE):
+        self.events=events;self.jobs=queue.Queue();self.busy=threading.Event();self.closed=False;self.voice_id=voice_id
         threading.Thread(target=self.worker,daemon=True,name='speech').start()
     def say(self,text):
         if self.closed:return
-        self.busy.set();self.jobs.put(text)
+        self.busy.set();self.jobs.put((text,self.voice_id))
+    def select(self,voice_id):
+        if voice_id not in voices.VOICES:raise ValueError('Неизвестный голос')
+        self.voice_id=voice_id
     def worker(self):
-        voice=None
+        voice=None;loaded_id=None
         while True:
-            text=self.jobs.get()
-            if text is None:return
+            job=self.jobs.get()
+            if job is None:return
+            text,voice_id=job
             try:
-                if voice is None:
-                    if not VOICE_MODEL.is_file():raise RuntimeError('Мужской голос не установлен. Запусти install.cmd ещё раз.')
+                if loaded_id!=voice_id or voice is None:
+                    voice=None;loaded_id=None
+                    if not voices.installed(voice_id):raise RuntimeError('Голос не установлен. Выбери и загрузи его в настройках.')
                     from piper_tts import PiperVoice
-                    voice=PiperVoice.load(str(VOICE_MODEL))
-                    self.events.put(('voice_ready','Дмитрий · локальный нейроголос Piper'))
+                    voice=PiperVoice.load(str(voices.model_path(voice_id)))
+                    loaded_id=voice_id
+                    self.events.put(('voice_ready',voices.VOICES[voice_id][0]+' · Piper'))
                 import winsound
                 audio=io.BytesIO()
                 with wave.open(audio,'wb') as wav:voice.synthesize_wav(text,wav)
@@ -120,7 +128,12 @@ class Listener:
             if self.model is None:self.model=Model(str(MODEL))
             if stop.is_set():return
             device=sd.query_devices(None,'input');rate=int(device['default_samplerate'])
-            rec=KaldiRecognizer(self.model,rate);seg=Segmenter(rate);samples=[];calibration_id=-1
+            def recognizer():
+                rec=KaldiRecognizer(self.model,rate)
+                rec.SetMaxAlternatives(3)
+                return rec
+            rec=recognizer();seg=Segmenter(rate);samples=[];calibration_id=-1
+            captured=bytearray();grammar_rec=None
             def callback(indata,frames,timing,status):
                 if stop.is_set() or self.speaker.busy.is_set():return
                 try:q.put_nowait(bytes(indata))
@@ -129,14 +142,14 @@ class Listener:
                 emit('mic_ready',device['name']);was_busy=False
                 while not stop.is_set():
                     if self.speaker.busy.is_set():
-                        was_busy=True;self.level=0.;seg.reset()
+                        was_busy=True;self.level=0.;seg.reset();captured.clear()
                         while not q.empty():
                             try:q.get_nowait()
                             except queue.Empty:break
                         stop.wait(.07);continue
-                    if was_busy:rec=KaldiRecognizer(self.model,rate);was_busy=False
+                    if was_busy:rec=recognizer();captured.clear();was_busy=False
                     if self.calibrating and calibration_id!=self.calib_id:
-                        calibration_id=self.calib_id;samples=[];seg.reset();rec.Reset();emit('calibration_step',0)
+                        calibration_id=self.calib_id;samples=[];seg.reset();rec.Reset();captured.clear();emit('calibration_step',0)
                         while not q.empty():
                             try:q.get_nowait()
                             except queue.Empty:break
@@ -159,20 +172,39 @@ class Listener:
                                     else:emit('calibration_failed','Произнесения слишком различаются. Попробуй ещё раз в тихом месте.')
                                 continue
                             if matches(self.profile,feat):
-                                self.arm_command();seg.reset();rec.Reset();emit('acoustic_wake',None);continue
+                                self.arm_command();seg.reset();rec.Reset();captured.clear();emit('acoustic_wake',None);continue
                     else:seg.reset()
                     if self.calibrating:continue
+                    captured.extend(data)
+                    # Only a transient, bounded speech segment; never written to disk.
+                    if len(captured)>rate*2*12:del captured[:len(captured)-rate*2*12]
                     if rec.AcceptWaveform(data):
-                        text=json.loads(rec.Result()).get('text','').strip()
-                        if text and not stop.is_set():emit('heard',text)
+                        alternatives=speech_alternatives(json.loads(rec.Result()))
+                        audio=bytes(captured);captured.clear()
+                        if not alternatives or stop.is_set():continue
+                        text=alternatives[0];guess=''
+                        wake,_=strip_wake(text)
+                        if (wake or time.monotonic()<self.command_until) and route(text).action=='unknown_app':
+                            # The same small acoustic model, re-decoded only after an uncertain command.
+                            # [unk] prevents an unrestricted utterance from being a mandatory app name.
+                            try:
+                                if grammar_rec is None:
+                                    grammar_rec=KaldiRecognizer(self.model,rate,json.dumps(grammar_phrases(),ensure_ascii=False))
+                                else:grammar_rec.Reset()
+                                ready=grammar_rec.AcceptWaveform(audio)
+                                raw=grammar_rec.Result() if ready else grammar_rec.FinalResult()
+                                guess=json.loads(raw).get('text','').strip()
+                            except Exception:
+                                grammar_rec=None
+                        emit('heard',(text,alternatives[1:],guess))
         except Exception as e:
             if not stop.is_set():emit('mic_error',str(e))
         finally:emit('mic_stopped',None)
 
 class NoxApp:
     def __init__(self,root):
-        self.root=root; self.cfg=load_config(); self.events=queue.Queue(); self.gate=WakeGate(); self.speaker=Speaker(self.events); self.listener=Listener(self.events,self.speaker,self.cfg.get('wake_profile'))
-        self.mic_on=False; self.mic_ready=False; self.waiting=False; self.timers={}; self.timer_serial=0; self.tray=None; self.tray_ready=False; self.closing=False; self.searching=False; self.conversation=Conversation(); self.updating=False; self.followup=False
+        self.root=root; self.cfg=load_config(); self.events=queue.Queue(); self.gate=WakeGate(); self.speaker=Speaker(self.events,self.cfg['voice_id']); self.listener=Listener(self.events,self.speaker,self.cfg.get('wake_profile'))
+        self.mic_on=False; self.mic_ready=False; self.waiting=False; self.timers={}; self.timer_serial=0; self.tray=None; self.tray_ready=False; self.closing=False; self.searching=False; self.conversation=Conversation(); self.updating=False; self.followup=False; self.voice_downloading=False; self.voice_refresh=None
         root.title('Nox'); root.geometry('960x660'); root.minsize(800,560); root.configure(bg=BG); root.protocol('WM_DELETE_WINDOW',self.hide)
         self.anim_origin=time.monotonic(); self._ui(); self.setup_tray(); self.root.after(70,self.poll); self.root.after(500,self.tick); self.root.after(100,self.animate_orb)
         if self.cfg['mic']:self.root.after(350,self.enable_mic)
@@ -246,8 +278,11 @@ class NoxApp:
     def submit(self):
         text=self.entry.get().strip()
         if text:self.entry.delete(0,'end');self.handle(text)
-    def handle(self,text):
-        self.log('Ты',text); intent=self.conversation.handle(text,tuple(self.cfg['custom_apps']))
+    def handle(self,text,alternatives=None,guess=''):
+        self.log('Ты',text); aliases=tuple(self.cfg['custom_apps']);intent=self.conversation.handle(text,aliases)
+        if alternatives is not None and intent.action=='unknown_app':
+            proposal=speech_proposal(text,alternatives,guess,aliases)
+            if proposal:intent=self.conversation.propose(proposal)
         try:self.execute(intent)
         except Exception as e:self.reply(f'Не получилось: {e}',False)
     def arm_followup(self):
@@ -267,7 +302,7 @@ class NoxApp:
         elif action=='cancel':self.reply('Хорошо, отменил.')
         elif action=='update':self.check_update()
         elif action.startswith('ask_'):
-            prompt={'ask_app':'Что открыть?', 'ask_timer':'На сколько поставить таймер?', 'ask_file':'Как называется файл?', 'ask_web':'Что найти в интернете?', 'ask_youtube':'Что найти на Ютубе?', 'ask_scope':f'Где искать «{value}»: на компьютере, в интернете или на Ютубе?'}[action]
+            prompt={'ask_app':'Что открыть?', 'ask_timer':'На сколько поставить таймер?', 'ask_file':'Как называется файл?', 'ask_web':'Что найти в интернете?', 'ask_youtube':'Что найти на Ютубе?', 'ask_scope':f'Где искать «{value}»: на компьютере, в интернете или на Ютубе?', 'ask_confirm_app':f'Ты имел в виду {APP_NAMES.get(value,value)}? Скажи да или нет.'}[action]
             self.reply(prompt)
             # Arm after speech ends, not while Nox is speaking.
             if self.mic_on:self.followup=True;self.root.after(200,self.arm_followup)
@@ -293,7 +328,7 @@ class NoxApp:
             else:open_path(folder({'downloads':'Downloads','documents':'Documents','desktop':'Desktop'}[value]))
             self.reply('Открываю.')
         elif action=='custom_app':open_path(self.cfg['custom_apps'][value]);self.reply('Открываю.')
-        elif action=='unknown_app':self.reply(f'Не знаю программу «{value}». Добавь её в настройках.')
+        elif action=='unknown_app':self.reply(f'Я услышал «{value}», но не понял, что открыть. Повтори название или добавь программу в настройках.')
         elif action=='media':media(value);self.reply({'volume_up':'Громкость повышена.','volume_down':'Громкость снижена.','mute':'Звук выключен.','unmute':'Звук включен.'}.get(value,'Команда отправлена.'),False)
         elif action=='screenshot':
             from PIL import ImageGrab
@@ -421,8 +456,48 @@ class NoxApp:
             win.destroy();self.gate.cancel();self.listener.request_calibration();self.log('Система','Обучение имени. Скажи «Нокс» три раза, каждый раз дожидаясь сообщения о принятом образце.');
             if not self.mic_on:self.enable_mic()
         self.button(tools,'Обучить имя «Нокс»',train,True).pack(side='left')
-        self.button(tools,'Проверить голос',lambda:self.reply('На связи. Чем помочь?')).pack(side='left',padx=8)
+        self.button(tools,'Голос Нокса',self.voice_settings).pack(side='left',padx=8)
         self.button(win,'Открыть папку данных',lambda:open_path(DATA)).pack(anchor='w',padx=18,pady=(0,12));refresh()
+    def voice_settings(self):
+        win=self.window('Голос Нокса',550,330)
+        tk.Label(win,text='Голос Нокса',bg=PANEL,fg=GOLD,font=('Segoe UI Semibold',19)).pack(anchor='w',padx=22,pady=(20,6))
+        tk.Label(win,text='Русский нейроголос Piper. Загружается только выбранная модель; затем голос работает без интернета.',bg=PANEL,fg=MUTED,wraplength=500,justify='left').pack(anchor='w',padx=22,pady=(0,12))
+        options={entry[0]:key for key,entry in voices.VOICES.items()}
+        selected=tk.StringVar(value=voices.VOICES[self.cfg['voice_id']][0])
+        combo=ttk.Combobox(win,state='readonly',values=list(options),textvariable=selected,font=('Segoe UI',11))
+        combo.pack(fill='x',padx=22,ipady=5)
+        status=tk.Label(win,bg=PANEL,fg=MUTED,wraplength=500,justify='left')
+        status.pack(anchor='w',padx=22,pady=10)
+        def voice_id():return options[selected.get()]
+        def refresh(*_):
+            if not win.winfo_exists():return
+            v=voice_id()
+            status.configure(text=('Выбран сейчас. ' if self.cfg['voice_id']==v else '')+('Уже загружен.' if voices.installed(v) else 'Потребуется загрузка около 63 МБ.'))
+        self.voice_refresh=refresh
+        combo.bind('<<ComboboxSelected>>',refresh);refresh()
+        row=tk.Frame(win,bg=PANEL);row.pack(fill='x',padx=22,pady=6)
+        self.button(row,'Послушать образец',lambda:webbrowser.open(voices.sample_url(voice_id()))).pack(side='left')
+        def choose():
+            v=voice_id()
+            if self.voice_downloading:self.log('Система','Уже загружаю другой голос.');return
+            if voices.installed(v):self.activate_voice(v);refresh();return
+            if not messagebox.askyesno('Загрузка голоса',f'Загрузить голос «{voices.VOICES[v][0]}» (около 63 МБ)?',parent=win):return
+            self.voice_downloading=True;status.configure(text='Загрузка… Подожди сообщения в диалоге.')
+            self.log('Система','Загружаю голос: '+voices.VOICES[v][0])
+            def work():
+                last=[0]
+                def progress(done,total):
+                    step=done//5_000_000
+                    if step!=last[0]:last[0]=step;self.events.put(('voice_progress',(done,total)))
+                try:voices.install_voice(v,progress);self.events.put(('voice_downloaded',v))
+                except Exception as e:self.events.put(('voice_download_error',str(e)))
+            threading.Thread(target=work,daemon=True,name='voice-download').start()
+        self.button(row,'Использовать',choose,True).pack(side='left',padx=8)
+        self.button(win,'Проверить текущий голос',lambda:self.speaker.say('Я Нокс. Все системы в норме. Чем могу помочь?')).pack(anchor='w',padx=22,pady=(8,0))
+    def activate_voice(self,voice_id):
+        self.cfg['voice_id']=voice_id;self.speaker.select(voice_id)
+        self.voice_var.set(True);self.change_voice()
+        self.reply('Я Нокс. Все системы в норме. Чем могу помочь?')
     def check_update(self):
         if self.updating:
             self.log('Система','Проверка или загрузка обновления уже идёт.');return
@@ -488,11 +563,20 @@ class NoxApp:
                     self.cfg['wake_profile']=payload;self.persist();self.log('Система','Имя обучено. Скажи «Нокс», дождись сигнала, затем произнеси команду.');self.root.bell()
                 elif k=='heard':
                     if self.speaker.busy.is_set() or self.listener.calibrating:continue
-                    mode,cmd=self.gate.accept(payload)
+                    text,alternatives,guess=payload
+                    mode,cmd=self.gate.accept(text)
                     if mode=='armed':self.listener.arm_command();self.status.configure(text='Слушаю команду');self.root.bell()
-                    elif mode=='command':self.listener.disarm_command();self.handle(cmd)
+                    elif mode=='command':self.listener.disarm_command();self.handle(cmd,alternatives,guess)
                 elif k=='mic_error':self.log('Система','Микрофон: '+payload);self.disable_mic()
                 elif k=='mic_stopped':self.disable_mic()
+            elif k=='voice_progress':
+                done,total=v;self.log('Система',f'Голос: загружено {done//1_000_000} МБ'+(f' из {total//1_000_000} МБ' if total else ''))
+            elif k=='voice_downloaded':
+                self.voice_downloading=False;self.activate_voice(v)
+                if self.voice_refresh:self.voice_refresh()
+            elif k=='voice_download_error':
+                self.voice_downloading=False;self.log('Система','Голос не загружен: '+v);self.show()
+                if self.voice_refresh:self.voice_refresh()
             elif k=='voice_ready':self.log('Система','Голос: '+v)
             elif k=='voice_error':self.log('Система',v);self.voice_var.set(False);self.change_voice()
             elif k=='search_result':self.results(*v)

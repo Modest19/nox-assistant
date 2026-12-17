@@ -21,7 +21,7 @@ if errorlevel 1 goto fail
 if errorlevel 1 goto fail
 ".venv\Scripts\python.exe" setup_model.py
 if errorlevel 1 goto fail
-".venv\Scripts\python.exe" setup_voice.py
+".venv\Scripts\python.exe" setup_voice.py --install
 if errorlevel 1 goto fail
 if not exist "assets\orb-atlas.png" ".venv\Scripts\python.exe" build_orb.py
 if errorlevel 1 goto fail
