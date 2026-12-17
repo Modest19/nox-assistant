@@ -1,17 +1,19 @@
 """The UI moves ONE pre-rendered image and a few thin lines; no 3D redraw on the Tk thread."""
 from pathlib import Path
-import math
+import math,threading
 from PIL import Image,ImageTk
 
 BASE=Path(__file__).resolve().parent
-FRAMES=60;FPS=24;CELL=320
+FRAMES=120;FPS=60;CELL=384;COLS=12;ROWS=10
 
 def frame_index(seconds):return int(max(0,seconds)*FPS)%FRAMES
 
 class DigitalOrb:
     def __init__(self,canvas):
         self.canvas=canvas;self.photos={};self.size=0;self.last_frame=None;self.last_static=None
-        self.atlas=Image.open(BASE/'assets'/'orb-atlas.png').convert('RGB')
+        self.atlas=None;self.atlas_loading=False;self.atlas_error=None
+        self.atlas_path=BASE/'assets'/'orb-atlas.png'
+        self.request_atlas()
         self.bitmap=canvas.create_image(0,0,anchor='center')
         self.rings=[canvas.create_oval(0,0,0,0,outline=c,width=1) for c in ('#252620','#2a2a27','#1f2225')]
         self.arc=canvas.create_arc(0,0,0,0,start=0,extent=47,outline='#c49a52',style='arc',width=2)
@@ -21,12 +23,26 @@ class DigitalOrb:
         if self.size==size:return
         self.photos.clear();self.size=size
         self.last_frame=None;self.last_static=None
+    def request_atlas(self):
+        if self.atlas is not None or self.atlas_loading or self.atlas_error:return
+        self.atlas_loading=True
+        def decode():
+            try:
+                with Image.open(self.atlas_path) as source:
+                    if source.size!=(CELL*COLS,CELL*ROWS):raise ValueError('Wrong orb atlas size')
+                    self.atlas=source.convert('RGB')
+            except Exception as exc:self.atlas_error=str(exc)
+            finally:self.atlas_loading=False
+        threading.Thread(target=decode,daemon=True,name='orb-decode').start()
     def photo_for(self,i):
         if i not in self.photos:
-            x=(i%10)*CELL;y=(i//10)*CELL
+            if self.atlas is None:
+                self.request_atlas();return None
+            x=(i%COLS)*CELL;y=(i//COLS)*CELL
             f=self.atlas.crop((x,y,x+CELL,y+CELL))
-            if self.size!=CELL:f=f.resize((self.size,self.size),Image.Resampling.BILINEAR)
+            if self.size!=CELL:f=f.resize((self.size,self.size),Image.Resampling.LANCZOS)
             self.photos[i]=ImageTk.PhotoImage(f)
+            if len(self.photos)==FRAMES:self.atlas.close();self.atlas=None
         return self.photos[i]
     def draw(self,state='idle',now=0.,level=0.,animate=True):
         c=self.canvas;w,h=c.winfo_width(),c.winfo_height()
@@ -36,12 +52,13 @@ class DigitalOrb:
         self.prepare(target)
         if not animate:
             static=(state,w,h)
-            if self.last_static==static:return
+            if self.last_static==static and self.last_frame is not None:return
             self.last_static=static;now=0.;level=0.
         else:self.last_static=None
         idx=frame_index(now)
         if idx!=self.last_frame:
-            c.itemconfigure(self.bitmap,image=self.photo_for(idx));self.last_frame=idx
+            photo=self.photo_for(idx)
+            if photo is not None:c.itemconfigure(self.bitmap,image=photo);self.last_frame=idx
         cx,cy=w/2,h/2;r=target*.465
         c.coords(self.bitmap,cx,cy)
         for item,ratio in zip(self.rings,(1.02,.985,.91)):

@@ -67,3 +67,35 @@ class NewCommands(unittest.TestCase):
             with patch.object(distlib,'__file__',str(resource/'__init__.py')),patch('importlib.metadata.distribution',side_effect=metadata.PackageNotFoundError):
                 with zipfile.ZipFile(io.BytesIO(nox.make_launcher_bytes())) as z:
                     self.assertEqual(z.read('LICENSE-distlib.txt'),expected)
+
+    def test_native_layout_fits_screen(self):
+        for width,height,dpi,pref in ((1366,728,120,'auto'),(1920,1040,144,'auto'),(1920,1040,96,125),(1280,680,96,150)):
+            scale,initial,minimum=nox.layout_metrics(width,height,dpi,pref)
+            self.assertGreaterEqual(scale,.65)
+            self.assertLessEqual(initial[0],width-24)
+            self.assertLessEqual(initial[1],height-52)
+            self.assertLessEqual(minimum[0],initial[0])
+            self.assertLessEqual(minimum[1],initial[1])
+        self.assertAlmostEqual(nox.layout_metrics(1920,1040,120)[0],1.25)
+
+    def test_skip_redundant_redraw(self):
+        from unittest.mock import Mock
+        widget=Mock()
+        widget.cget.side_effect=lambda k:{'text':'ready','fg':'green'}[k]
+        nox.update_text(widget,'ready',fg='green')
+        widget.configure.assert_not_called()
+        nox.update_text(widget,'ready',fg='yellow')
+        widget.configure.assert_called_once_with(fg='yellow')
+
+    def test_animation_maximized_and_hidden(self):
+        from unittest.mock import Mock
+        app=Mock()
+        app.closing=False;app.cfg={'animation':True,'animation_fps':60}
+        app.root.state.return_value='zoomed';app.canvas.winfo_ismapped.return_value=1
+        app.anim_origin=0;app.frame_due=None
+        nox.NoxApp.animate_orb(app)
+        app.orb.draw.assert_called_once()
+        app.orb.draw.reset_mock();app.root.state.return_value='iconic'
+        nox.NoxApp.animate_orb(app)
+        app.orb.draw.assert_not_called()
+        self.assertIsNone(app.frame_due)

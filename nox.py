@@ -20,7 +20,7 @@ MODEL=BASE/'models'/'vosk-model-small-ru-0.22'
 CONFIG=DATA/'settings.json'
 BG='#101216'; RAIL='#171d19'; PANEL='#1a201d'; PANEL2='#293129'; BORDER='#343c34'; FG='#e8e8dc'; MUTED='#a6afa3'; GOLD='#e7c68b'; GREEN='#9ec6a6'; RED='#ee9b87'
 FONT='Segoe UI' if os.name=='nt' else 'DejaVu Sans'
-DEFAULT={'mic':False,'voice':True,'custom_apps':{},'autostart':False,'animation':True,'wake_profile':None,'voice_id':voices.DEFAULT_VOICE,'speech_aliases':{}}
+DEFAULT={'mic':False,'voice':True,'custom_apps':{},'autostart':False,'animation':True,'animation_fps':60,'interface_scale':'auto','wake_profile':None,'voice_id':voices.DEFAULT_VOICE,'speech_aliases':{}}
 HELP=[('Новые команды','Покажи состояние системы · Поставь громкость на 40 процентов · Сколько будет 12 умножить на 17 · Повтори ответ · Открой настройки Нокса'),('Время и состояние','Сколько времени? · Какое сегодня число? · Заряд батареи'),('Программы','Открой калькулятор · Запусти блокнот · Открой YouTube'),('Мультимедиа','Громче · Тише · Выключи звук · Пауза · Следующий трек'),('Таймеры','Таймер на пять минут · Напомни через 10 минут сделать перерыв · Отмени таймеры'),('Поиск','Найди файл механика · Найди на Ютубе музыку · Загугли погоду · Сделай скриншот'),('Управление','Заблокируй компьютер · Отключи микрофон · Покажи команды')]
 KEYS={'volume_up':0xAF,'volume_down':0xAE,'mute_toggle':0xAD,'play_pause':0xB3,'next':0xB0,'previous':0xB1}
 
@@ -29,6 +29,8 @@ def load_config():
         obj=json.loads(CONFIG.read_text(encoding='utf-8'))
         if not isinstance(obj,dict): return DEFAULT.copy()
         cfg=DEFAULT|obj
+        if cfg.get('animation_fps') not in (30,60):cfg['animation_fps']=60
+        if cfg.get('interface_scale') not in ('auto',90,100,110,125,150):cfg['interface_scale']='auto'
         if not isinstance(cfg.get('custom_apps'),dict): cfg['custom_apps']={}
         if cfg.get('voice_id') not in voices.VOICES:cfg['voice_id']=voices.DEFAULT_VOICE
         if not isinstance(cfg.get('speech_aliases'),dict):cfg['speech_aliases']={}
@@ -369,22 +371,82 @@ class Listener:
             if not stop.is_set():emit('mic_error',str(e))
         finally:emit('mic_stopped',None)
 
+def enable_native_dpi():
+    """Set Windows DPI awareness before creating any Tk/Win32 windows."""
+    if os.name!='nt':return
+    try:
+        # System DPI aware: sharp on the laptop's primary screen, stable with Tk 8.6.
+        user=ctypes.WinDLL('user32',use_last_error=True)
+        fn=user.SetProcessDpiAwarenessContext
+        fn.argtypes=[ctypes.c_void_p];fn.restype=ctypes.c_int
+        if fn(ctypes.c_void_p(-2)):return
+    except (AttributeError,OSError):pass
+    try:
+        fn=ctypes.WinDLL('shcore').SetProcessDpiAwareness
+        fn.argtypes=[ctypes.c_int];fn.restype=ctypes.c_long
+        if fn(1)==0:return
+    except (AttributeError,OSError):pass
+    try:ctypes.WinDLL('user32').SetProcessDPIAware()
+    except (AttributeError,OSError):pass
+
+def layout_metrics(width,height,dpi,preference='auto'):
+    """Fit the scaled design inside the usable screen area, including window chrome."""
+    requested=dpi/96 if preference=='auto' else preference/100
+    available_w=max(1,width-24);available_h=max(1,height-52)
+    factor=max(.65,min(2.0,requested,available_w/860,available_h/575))
+    minimum=(min(available_w,round(860*factor)),min(available_h,round(575*factor)))
+    initial=(min(available_w,round(1120*factor)),min(available_h,round(710*factor)))
+    return factor,initial,minimum
+
+def screen_metrics(root):
+    width,height=root.winfo_screenwidth(),root.winfo_screenheight()
+    dpi=float(root.winfo_fpixels('1i'))
+    if os.name=='nt':
+        try:
+            from ctypes import wintypes
+            user=ctypes.WinDLL('user32',use_last_error=True)
+            rect=wintypes.RECT()
+            fn=user.SystemParametersInfoW
+            fn.argtypes=[wintypes.UINT,wintypes.UINT,ctypes.c_void_p,wintypes.UINT];fn.restype=wintypes.BOOL
+            if fn(0x0030,0,ctypes.byref(rect),0):
+                width,height=rect.right-rect.left,rect.bottom-rect.top
+        except (AttributeError,OSError):pass
+        try:
+            fn=user.GetDpiForWindow
+            fn.argtypes=[wintypes.HWND];fn.restype=wintypes.UINT
+            dpi=fn(root.winfo_id()) or dpi
+        except (AttributeError,OSError,UnboundLocalError):pass
+    return width,height,max(72,min(240,dpi))
+
+def update_text(widget,text,**options):
+    """Only invalidate the label's geometry when a value actually changed."""
+    changes={k:v for k,v in {'text':text,**options}.items() if str(widget.cget(k))!=str(v)}
+    if changes:widget.configure(**changes)
+
 class NoxApp:
     def __init__(self,root):
         self.root=root; self.cfg=load_config(); self.events=queue.Queue(); self.gate=WakeGate(); self.speaker=Speaker(self.events,self.cfg['voice_id']); self.listener=Listener(self.events,self.speaker,self.cfg.get('wake_profile'))
         self.mic_on=False; self.mic_ready=False; self.waiting=False; self.timers={}; self.timer_serial=0; self.tray=None; self.tray_ready=False; self.closing=False; self.searching=False; self.conversation=Conversation(); self.updating=False; self.followup=False; self.voice_downloading=False; self.voice_refresh=None; self.last_reply=''; self.last_app=None; self.pending_correction=None; self.update_offer_data=None; self.current_page='home'; self.next_stats=0; self.log_entries=0; self.launcher_building=False
-        root.title('Nox'); root.geometry('1080x690'); root.minsize(860,575); root.configure(bg=BG); root.protocol('WM_DELETE_WINDOW',self.hide)
+        width,height,dpi=screen_metrics(root)
+        self.ui_scale,initial,minimum=layout_metrics(width,height,dpi,self.cfg.get('interface_scale','auto'))
+        root.tk.call('tk','scaling',self.ui_scale*96/72)
+        root.title('Nox');root.geometry(f'{initial[0]}x{initial[1]}');root.minsize(*minimum);root.configure(bg=BG);root.protocol('WM_DELETE_WINDOW',self.hide)
+        self.frame_due=None;self.anim_visible=False
         self.anim_origin=time.monotonic(); self._ui(); self.setup_tray(); self.root.after(70,self.poll); self.root.after(500,self.tick); self.root.after(100,self.animate_orb)
         if self.cfg['mic']:self.root.after(350,self.enable_mic)
         if '--minimized' in sys.argv:self.root.after(1200,self.hide)
         self.log('Нокс','На связи. Введи команду или включи микрофон.')
+    def px(self,value):
+        if isinstance(value,(tuple,list)):return tuple(self.px(v) for v in value)
+        return max(1,round(value*self.ui_scale)) if value else 0
+
     def button(self,parent,text,command,primary=False,compact=False):
         bg=GOLD if primary else PANEL2
         fg=BG if primary else FG
         hover='#e8cc94' if primary else '#353a36'
         b=tk.Button(parent,text=text,command=command,bg=bg,fg=fg,activebackground=hover,
                     activeforeground=fg,disabledforeground=MUTED,relief='flat',bd=0,highlightthickness=0,
-                    padx=12 if compact else 16,pady=7 if compact else 10,
+                    padx=self.px(12 if compact else 16),pady=self.px(7 if compact else 10),
                     font=(FONT,10,'bold' if primary else 'normal'),cursor='hand2')
         b.bind('<Enter>',lambda _:(b.configure(bg=hover) if str(b['state'])!='disabled' else None))
         b.bind('<Leave>',lambda _:b.configure(bg=bg))
@@ -422,46 +484,48 @@ class NoxApp:
         except tk.TclError:pass
         style.configure('TScrollbar',background='#373d35',troughcolor=BG,bordercolor=BG,
                         arrowcolor=MUTED,lightcolor='#373d35',darkcolor='#373d35')
+        style.map('TScrollbar',background=[('disabled',PANEL2),('pressed','#68654e'),('active','#505748'),('!disabled','#373d35')],
+                  arrowcolor=[('disabled','#697166'),('!disabled',MUTED)],troughcolor=[('disabled',BG),('!disabled',BG)])
         style.configure('TCombobox',fieldbackground=PANEL2,background=PANEL2,foreground=FG,
-                        arrowcolor=GOLD,selectbackground='#4d4934',selectforeground=FG,padding=6)
+                        arrowcolor=GOLD,selectbackground='#4d4934',selectforeground=FG,padding=self.px(6),bordercolor=BORDER,lightcolor=BORDER,darkcolor=BORDER)
         style.map('TCombobox',fieldbackground=[('readonly',PANEL2)],foreground=[('readonly',FG)],
                   selectbackground=[('readonly',PANEL2)],selectforeground=[('readonly',FG)])
         style.configure('Nox.Horizontal.TProgressbar',troughcolor=BG,background=GOLD,bordercolor=BORDER,
                         lightcolor=GOLD,darkcolor=GOLD)
         self.voice_var=tk.BooleanVar(value=bool(self.cfg['voice']))
         self.pages={};self.nav={};self.settings_tabs={};self.settings_buttons={}
-        rail=tk.Frame(self.root,bg=RAIL,width=174);rail.grid(row=0,column=0,sticky='nsew');rail.pack_propagate(False)
-        brand=tk.Frame(rail,bg=RAIL);brand.pack(fill='x',padx=18,pady=(24,26))
-        mark=tk.Canvas(brand,width=32,height=32,background=RAIL,highlightthickness=0)
-        mark.pack(side='left',padx=(0,8))
-        mark.create_oval(5,5,27,27,outline=GOLD,width=2)
-        mark.create_arc(2,2,30,30,start=30,extent=99,style='arc',outline=GOLD,width=2)
-        mark.create_oval(21,3,26,8,fill=GOLD,outline=GOLD)
+        rail=tk.Frame(self.root,bg=RAIL,width=self.px(174));rail.grid(row=0,column=0,sticky='nsew');rail.pack_propagate(False)
+        brand=tk.Frame(rail,bg=RAIL);brand.pack(fill='x',padx=self.px(18),pady=self.px((24,26)))
+        mark=tk.Canvas(brand,width=self.px(32),height=self.px(32),background=RAIL,highlightthickness=0)
+        mark.pack(side='left',padx=self.px((0,8)))
+        mark.create_oval(self.px(5),self.px(5),self.px(27),self.px(27),outline=GOLD,width=2)
+        mark.create_arc(self.px(2),self.px(2),self.px(30),self.px(30),start=30,extent=99,style='arc',outline=GOLD,width=2)
+        mark.create_oval(self.px(21),self.px(3),self.px(26),self.px(8),fill=GOLD,outline=GOLD)
         self.label(brand,'N O X',20,GOLD,RAIL,True).pack(side='left')
         navigation=(('home','⌂  Диалог'),('commands','≡  Команды'),('files','▤  Файлы'),
                     ('settings','⚙  Настройки'),('updates','↻  Обновления'))
         for key,title in navigation:
-            slot=tk.Frame(rail,bg=RAIL);slot.pack(fill='x',padx=11,pady=3)
-            stripe=tk.Frame(slot,bg=RAIL,width=3);stripe.pack(side='left',fill='y')
+            slot=tk.Frame(rail,bg=RAIL);slot.pack(fill='x',padx=self.px(11),pady=self.px(3))
+            stripe=tk.Frame(slot,bg=RAIL,width=self.px(3));stripe.pack(side='left',fill='y')
             b=tk.Button(slot,text=title,command=lambda k=key:self.page(k),relief='flat',bd=0,
                         bg=RAIL,fg=MUTED,activebackground=PANEL2,activeforeground=FG,
-                        padx=11,pady=12,anchor='w',font=(FONT,11),cursor='hand2',highlightthickness=0)
+                        padx=self.px(11),pady=self.px(12),anchor='w',font=(FONT,11),cursor='hand2',highlightthickness=0)
             b.pack(side='left',fill='x',expand=True);self.nav[key]=(b,stripe)
-        rail_bottom=tk.Frame(rail,bg=RAIL);rail_bottom.pack(side='bottom',fill='x',padx=13,pady=14)
-        self.label(rail_bottom,'●  Локально',10,GREEN,RAIL,True).pack(anchor='w',padx=3,pady=(0,6))
-        self.rail_voice=self.label(rail_bottom,'',9,MUTED,RAIL,wraplength=143,justify='left')
-        self.rail_voice.pack(anchor='w',padx=3)
-        self.label(rail_bottom,'v'+updater.current_version(BASE),9,MUTED,RAIL).pack(anchor='w',padx=3,pady=(2,13))
-        tk.Frame(rail_bottom,bg=BORDER,height=1).pack(fill='x',pady=(0,9))
-        self.button(rail_bottom,'Свернуть',self.hide,compact=True).pack(fill='x',pady=(0,5))
+        rail_bottom=tk.Frame(rail,bg=RAIL);rail_bottom.pack(side='bottom',fill='x',padx=self.px(13),pady=self.px(14))
+        self.label(rail_bottom,'●  Локально',10,GREEN,RAIL,True).pack(anchor='w',padx=self.px(3),pady=self.px((0,6)))
+        self.rail_voice=self.label(rail_bottom,'',9,MUTED,RAIL,wraplength=self.px(143),justify='left')
+        self.rail_voice.pack(anchor='w',padx=self.px(3))
+        self.label(rail_bottom,'v'+updater.current_version(BASE),9,MUTED,RAIL).pack(anchor='w',padx=self.px(3),pady=self.px((2,13)))
+        tk.Frame(rail_bottom,bg=BORDER,height=self.px(1)).pack(fill='x',pady=self.px((0,9)))
+        self.button(rail_bottom,'Свернуть',self.hide,compact=True).pack(fill='x',pady=self.px((0,5)))
         self.button(rail_bottom,'Выход',self.quit,compact=True).pack(fill='x')
         main=tk.Frame(self.root,bg=BG);main.grid(row=0,column=1,sticky='nsew')
         main.grid_columnconfigure(0,weight=1);main.grid_rowconfigure(1,weight=1)
-        header=tk.Frame(main,bg=BG);header.grid(row=0,column=0,sticky='ew',padx=22,pady=(17,12))
+        header=tk.Frame(main,bg=BG);header.grid(row=0,column=0,sticky='ew',padx=self.px(22),pady=self.px((17,12)))
         self.page_title=self.label(header,'Диалог',24,FG,bold=True);self.page_title.pack(side='left')
         self.header_status=self.label(header,'● Микрофон выключен',10,MUTED,bold=True)
         self.header_status.pack(side='right')
-        self.shell=tk.Frame(main,bg=BG);self.shell.grid(row=1,column=0,sticky='nsew',padx=22,pady=(0,13))
+        self.shell=tk.Frame(main,bg=BG);self.shell.grid(row=1,column=0,sticky='nsew',padx=self.px(22),pady=self.px((0,13)))
         self.shell.grid_columnconfigure(0,weight=1);self.shell.grid_rowconfigure(0,weight=1)
         for key,_ in navigation:
             page=tk.Frame(self.shell,bg=BG);page.grid(row=0,column=0,sticky='nsew');page.grid_remove();self.pages[key]=page
@@ -470,7 +534,7 @@ class NoxApp:
         self.build_files(self.pages['files'])
         self.build_settings(self.pages['settings'])
         self.build_updates(self.pages['updates'])
-        footer=tk.Frame(main,bg=BG);footer.grid(row=2,column=0,sticky='ew',padx=22,pady=(0,12))
+        footer=tk.Frame(main,bg=BG);footer.grid(row=2,column=0,sticky='ew',padx=self.px(22),pady=self.px((0,12)))
         self.sys_footer=self.label(footer,'Распознавание и голос работают на устройстве',9,MUTED)
         self.sys_footer.pack(side='left')
         self.footer_task=self.label(footer,'',9,MUTED);self.footer_task.pack(side='right')
@@ -501,69 +565,69 @@ class NoxApp:
         self.page('home');self.handle(phrase)
 
     def build_home(self,home):
-        home.grid_columnconfigure(0,weight=4,minsize=238);home.grid_columnconfigure(1,weight=6,minsize=340)
+        home.grid_columnconfigure(0,weight=4,minsize=self.px(238));home.grid_columnconfigure(1,weight=6,minsize=self.px(340))
         home.grid_rowconfigure(0,weight=1)
-        left=self.card(home);left.grid(row=0,column=0,sticky='nsew',padx=(0,12))
-        left.grid_columnconfigure(0,weight=1);left.grid_rowconfigure(1,weight=1,minsize=155)
-        self.label(left,'Голосовое управление',12,FG,bold=True).grid(row=0,column=0,sticky='w',padx=15,pady=(15,4))
-        self.canvas=tk.Canvas(left,width=232,height=210,bg='#101216',highlightthickness=0)
-        self.canvas.grid(row=1,column=0,sticky='nsew',padx=12,pady=6);self.orb=DigitalOrb(self.canvas)
+        left=self.card(home);left.grid(row=0,column=0,sticky='nsew',padx=self.px((0,12)))
+        left.grid_columnconfigure(0,weight=1);left.grid_rowconfigure(1,weight=1,minsize=self.px(155))
+        self.label(left,'Голосовое управление',12,FG,bold=True).grid(row=0,column=0,sticky='w',padx=self.px(15),pady=self.px((15,4)))
+        self.canvas=tk.Canvas(left,width=self.px(232),height=self.px(210),bg='#101216',highlightthickness=0)
+        self.canvas.grid(row=1,column=0,sticky='nsew',padx=self.px(12),pady=self.px(6));self.orb=DigitalOrb(self.canvas)
         self.status=tk.Label(left,text='Микрофон выключен',fg=FG,bg=PANEL,font=(FONT,15,'bold'),
-                             wraplength=250,justify='center')
-        self.status.grid(row=2,column=0,padx=10,pady=(7,4))
+                             wraplength=self.px(250),justify='center')
+        self.status.grid(row=2,column=0,padx=self.px(10),pady=self.px((7,4)))
         self.sub=tk.Label(left,text='Включи микрофон, чтобы говорить с Ноксом',fg=MUTED,bg=PANEL,
-                          font=(FONT,10),wraplength=250,justify='center')
-        self.sub.grid(row=3,column=0,padx=12,pady=(0,11))
-        controls=tk.Frame(left,bg=PANEL);controls.grid(row=4,column=0,sticky='ew',padx=12,pady=(0,5))
+                          font=(FONT,10),wraplength=self.px(250),justify='center')
+        self.sub.grid(row=3,column=0,padx=self.px(12),pady=self.px((0,11)))
+        controls=tk.Frame(left,bg=PANEL);controls.grid(row=4,column=0,sticky='ew',padx=self.px(12),pady=self.px((0,5)))
         controls.grid_columnconfigure(0,weight=1);controls.grid_columnconfigure(1,weight=1)
         self.mic_button=self.button(controls,'Микрофон: выкл',self.toggle_mic,compact=True)
-        self.mic_button.grid(row=0,column=0,sticky='ew',padx=(0,5))
+        self.mic_button.grid(row=0,column=0,sticky='ew',padx=self.px((0,5)))
         self.arm_button=self.button(controls,'Слушать',self.arm,True,compact=True)
-        self.arm_button.grid(row=0,column=1,sticky='ew',padx=(5,0))
-        self.check(left,'Озвучивать ответы',self.voice_var,self.change_voice).grid(row=5,column=0,sticky='w',padx=13,pady=(2,8))
-        tcard=tk.Frame(left,bg='#1c211c');tcard.grid(row=6,column=0,sticky='ew',padx=12,pady=(0,12))
-        self.label(tcard,'Таймеры',10,GOLD,bold=True).pack(anchor='w',padx=10,pady=(8,2))
-        self.timer_label=self.label(tcard,'Нет активных таймеров',10,MUTED,wraplength=230,justify='left')
-        self.timer_label.pack(anchor='w',padx=10,pady=(0,8))
+        self.arm_button.grid(row=0,column=1,sticky='ew',padx=self.px((5,0)))
+        self.check(left,'Озвучивать ответы',self.voice_var,self.change_voice).grid(row=5,column=0,sticky='w',padx=self.px(13),pady=self.px((2,8)))
+        tcard=tk.Frame(left,bg='#1c211c');tcard.grid(row=6,column=0,sticky='ew',padx=self.px(12),pady=self.px((0,12)))
+        self.label(tcard,'Таймеры',10,GOLD,bold=True).pack(anchor='w',padx=self.px(10),pady=self.px((8,2)))
+        self.timer_label=self.label(tcard,'Нет активных таймеров',10,MUTED,wraplength=self.px(230),justify='left')
+        self.timer_label.pack(anchor='w',padx=self.px(10),pady=self.px((0,8)))
 
         right=self.card(home);right.grid(row=0,column=1,sticky='nsew');right.grid_columnconfigure(0,weight=1)
         right.grid_rowconfigure(2,weight=1)
-        top=tk.Frame(right,bg=PANEL);top.grid(row=0,column=0,columnspan=2,sticky='ew',padx=15,pady=(12,7))
+        top=tk.Frame(right,bg=PANEL);top.grid(row=0,column=0,columnspan=2,sticky='ew',padx=self.px(15),pady=self.px((12,7)))
         self.label(top,'Разговор',12,FG,bold=True).pack(side='left')
         self.button(top,'Очистить',self.clear_log,compact=True).pack(side='right')
-        tk.Frame(right,bg=BORDER,height=1).grid(row=1,column=0,columnspan=2,sticky='ew',padx=15,pady=(0,6))
+        tk.Frame(right,bg=BORDER,height=self.px(1)).grid(row=1,column=0,columnspan=2,sticky='ew',padx=self.px(15),pady=self.px((0,6)))
         self.logbox=tk.Text(right,wrap='word',state='disabled',width=1,height=1,bg=PANEL,fg=FG,bd=0,
-                            highlightthickness=0,font=(FONT,11),padx=10,pady=6,insertbackground=FG)
-        self.logbox.grid(row=2,column=0,sticky='nsew',padx=(8,0))
+                            highlightthickness=0,font=(FONT,11),padx=self.px(10),pady=self.px(6),insertbackground=FG)
+        self.logbox.grid(row=2,column=0,sticky='nsew',padx=self.px((8,0)))
         sc=ttk.Scrollbar(right,command=self.logbox.yview,orient='vertical')
-        sc.grid(row=2,column=1,sticky='ns',padx=(0,6));self.logbox.config(yscrollcommand=sc.set)
+        sc.grid(row=2,column=1,sticky='ns',padx=self.px((0,6)));self.logbox.config(yscrollcommand=sc.set)
         for tag,color in (('who',GOLD),('you',GREEN),('system',MUTED)):
-            self.logbox.tag_configure(tag,foreground=color,font=(FONT,9,'bold'),spacing1=10,lmargin1=5,lmargin2=5)
-        self.logbox.tag_configure('msg',foreground=FG,spacing3=12,lmargin1=5,lmargin2=5,rmargin=4)
-        self.logbox.tag_configure('sysmsg',foreground=MUTED,font=(FONT,9),spacing3=6,lmargin1=5,lmargin2=5,rmargin=4)
-        self.clarify_frame=tk.Frame(right,bg=PANEL);self.clarify_frame.grid(row=3,column=0,columnspan=2,sticky='ew',padx=15,pady=(3,7))
+            self.logbox.tag_configure(tag,foreground=color,font=(FONT,9,'bold'),spacing1=self.px(10),lmargin1=self.px(5),lmargin2=self.px(5))
+        self.logbox.tag_configure('msg',foreground=FG,spacing3=self.px(12),lmargin1=self.px(5),lmargin2=self.px(5),rmargin=self.px(4))
+        self.logbox.tag_configure('sysmsg',foreground=MUTED,font=(FONT,9),spacing3=self.px(6),lmargin1=self.px(5),lmargin2=self.px(5),rmargin=self.px(4))
+        self.clarify_frame=tk.Frame(right,bg=PANEL);self.clarify_frame.grid(row=3,column=0,columnspan=2,sticky='ew',padx=self.px(15),pady=self.px((3,7)))
         self.clarify_frame.grid_remove()
-        chips=tk.Frame(right,bg=PANEL);chips.grid(row=4,column=0,columnspan=2,sticky='ew',padx=15,pady=(3,7))
+        chips=tk.Frame(right,bg=PANEL);chips.grid(row=4,column=0,columnspan=2,sticky='ew',padx=self.px(15),pady=self.px((3,7)))
         for i,(label,phrase) in enumerate((('YouTube','открой ютуб'),('Заряд','заряд батареи'),('Время','сколько времени'))):
-            chips.grid_columnconfigure(i,weight=1);self.button(chips,label,lambda p=phrase:self.quick_command(p),compact=True).grid(row=0,column=i,sticky='ew',padx=(0,6) if i<2 else 0)
-        cmd=tk.Frame(right,bg=PANEL);cmd.grid(row=5,column=0,columnspan=2,sticky='ew',padx=15,pady=(0,13));cmd.grid_columnconfigure(0,weight=1)
-        self.entry=self.field(cmd);self.entry.grid(row=0,column=0,sticky='ew',ipady=9,padx=(0,8));self.entry.bind('<Return>',lambda _:self.submit())
+            chips.grid_columnconfigure(i,weight=1);self.button(chips,label,lambda p=phrase:self.quick_command(p),compact=True).grid(row=0,column=i,sticky='ew',padx=self.px((0,6) if i<2 else 0))
+        cmd=tk.Frame(right,bg=PANEL);cmd.grid(row=5,column=0,columnspan=2,sticky='ew',padx=self.px(15),pady=self.px((0,13)));cmd.grid_columnconfigure(0,weight=1)
+        self.entry=self.field(cmd);self.entry.grid(row=0,column=0,sticky='ew',ipady=self.px(9),padx=self.px((0,8)));self.entry.bind('<Return>',lambda _:self.submit())
         self.button(cmd,'Отправить',self.submit,True).grid(row=0,column=1)
 
     def build_commands(self,pg):
         pg.grid_columnconfigure(0,weight=1);pg.grid_rowconfigure(2,weight=1)
-        self.label(pg,'Выбери команду или произнеси её по имени Нокс.',11,MUTED,wraplength=650).grid(row=0,column=0,sticky='w',pady=(0,10))
+        self.label(pg,'Выбери команду или произнеси её по имени Нокс.',11,MUTED,wraplength=self.px(650)).grid(row=0,column=0,sticky='w',pady=self.px((0,10)))
         self.command_search=tk.StringVar()
-        search=self.field(pg,self.command_search);search.grid(row=1,column=0,sticky='ew',ipady=9,pady=(0,10))
+        search=self.field(pg,self.command_search);search.grid(row=1,column=0,sticky='ew',ipady=self.px(9),pady=self.px((0,10)))
         self.command_search.trace_add('write',lambda *_:self.refresh_commands())
         panel=self.card(pg);panel.grid(row=2,column=0,sticky='nsew')
         panel.grid_rowconfigure(0,weight=1);panel.grid_columnconfigure(0,weight=1)
         self.commands_list=self.listbox(panel)
-        self.commands_list.grid(row=0,column=0,sticky='nsew',padx=(12,0),pady=12)
-        sc=ttk.Scrollbar(panel,orient='vertical',command=self.commands_list.yview);sc.grid(row=0,column=1,sticky='ns',padx=(2,12),pady=12)
+        self.commands_list.grid(row=0,column=0,sticky='nsew',padx=self.px((12,0)),pady=self.px(12))
+        sc=ttk.Scrollbar(panel,orient='vertical',command=self.commands_list.yview);sc.grid(row=0,column=1,sticky='ns',padx=self.px((2,12)),pady=self.px(12))
         self.commands_list.config(yscrollcommand=sc.set)
         self.commands_list.bind('<Double-Button-1>',lambda _:self.insert_command())
-        row=tk.Frame(pg,bg=BG);row.grid(row=3,column=0,sticky='ew',pady=(10,0))
+        row=tk.Frame(pg,bg=BG);row.grid(row=3,column=0,sticky='ew',pady=self.px((10,0)))
         self.command_count=self.label(row,'',10,MUTED);self.command_count.pack(side='left')
         self.button(row,'Вставить в диалог',self.insert_command,True).pack(side='right')
         self.refresh_commands()
@@ -587,20 +651,20 @@ class NoxApp:
     def build_files(self,pg):
         pg.grid_columnconfigure(0,weight=1);pg.grid_rowconfigure(2,weight=1)
         controls=tk.Frame(pg,bg=BG);controls.grid(row=0,column=0,sticky='ew');controls.grid_columnconfigure(0,weight=1)
-        self.file_query=tk.StringVar();e=self.field(controls,self.file_query);e.grid(row=0,column=0,sticky='ew',ipady=9,padx=(0,8))
+        self.file_query=tk.StringVar();e=self.field(controls,self.file_query);e.grid(row=0,column=0,sticky='ew',ipady=self.px(9),padx=self.px((0,8)))
         e.bind('<Return>',lambda _:self.search_from_page())
         self.button(controls,'Найти',self.search_from_page,True).grid(row=0,column=1)
-        self.file_status=self.label(pg,'Поиск по именам в документах, загрузках и на рабочем столе.',10,MUTED,wraplength=650)
-        self.file_status.grid(row=1,column=0,sticky='w',pady=10)
+        self.file_status=self.label(pg,'Поиск по именам в документах, загрузках и на рабочем столе.',10,MUTED,wraplength=self.px(650))
+        self.file_status.grid(row=1,column=0,sticky='w',pady=self.px(10))
         panel=self.card(pg);panel.grid(row=2,column=0,sticky='nsew');panel.grid_rowconfigure(0,weight=1);panel.grid_columnconfigure(0,weight=1)
-        self.files_list=self.listbox(panel,font=(FONT,10));self.files_list.grid(row=0,column=0,sticky='nsew',padx=(10,0),pady=(10,0))
-        vs=ttk.Scrollbar(panel,orient='vertical',command=self.files_list.yview);vs.grid(row=0,column=1,sticky='ns',padx=(3,10),pady=(10,0))
-        hs=ttk.Scrollbar(panel,orient='horizontal',command=self.files_list.xview);hs.grid(row=1,column=0,sticky='ew',padx=(10,0),pady=4)
+        self.files_list=self.listbox(panel,font=(FONT,10));self.files_list.grid(row=0,column=0,sticky='nsew',padx=self.px((10,0)),pady=self.px((10,0)))
+        vs=ttk.Scrollbar(panel,orient='vertical',command=self.files_list.yview);vs.grid(row=0,column=1,sticky='ns',padx=self.px((3,10)),pady=self.px((10,0)))
+        hs=ttk.Scrollbar(panel,orient='horizontal',command=self.files_list.xview);hs.grid(row=1,column=0,sticky='ew',padx=self.px((10,0)),pady=self.px(4))
         self.files_list.configure(yscrollcommand=vs.set,xscrollcommand=hs.set)
         self.files_list.bind('<Double-Button-1>',lambda _:self.open_result())
-        row=tk.Frame(pg,bg=BG);row.grid(row=3,column=0,sticky='ew',pady=(10,0))
+        row=tk.Frame(pg,bg=BG);row.grid(row=3,column=0,sticky='ew',pady=self.px((10,0)))
         self.button(row,'Открыть файл',self.open_result,True).pack(side='right')
-        self.button(row,'Показать в папке',self.reveal_result).pack(side='right',padx=8)
+        self.button(row,'Показать в папке',self.reveal_result).pack(side='right',padx=self.px(8))
         self.file_results=[]
 
     def search_from_page(self):
@@ -622,13 +686,13 @@ class NoxApp:
 
     def build_settings(self,pg):
         pg.grid_columnconfigure(0,weight=1);pg.grid_rowconfigure(1,weight=1)
-        bar=tk.Frame(pg,bg=BG);bar.grid(row=0,column=0,sticky='ew',pady=(0,12))
+        bar=tk.Frame(pg,bg=BG);bar.grid(row=0,column=0,sticky='ew',pady=self.px((0,12)))
         for i,(key,title) in enumerate((('voice','Голос'),('mic','Микрофон'),('apps','Программы'),('app','Приложение'))):
             bar.grid_columnconfigure(i,weight=1)
             b=tk.Button(bar,text=title,command=lambda k=key:self.settings_tab(k),font=(FONT,11),
                         bg=PANEL2,fg=MUTED,activebackground='#343b30',activeforeground=GOLD,
-                        relief='flat',bd=0,highlightthickness=0,padx=10,pady=10,cursor='hand2')
-            b.grid(row=0,column=i,sticky='ew',padx=(0,7) if i<3 else 0);self.settings_buttons[key]=b
+                        relief='flat',bd=0,highlightthickness=0,padx=self.px(10),pady=self.px(10),cursor='hand2')
+            b.grid(row=0,column=i,sticky='ew',padx=self.px((0,7) if i<3 else 0));self.settings_buttons[key]=b
         content=tk.Frame(pg,bg=BG);content.grid(row=1,column=0,sticky='nsew')
         content.grid_columnconfigure(0,weight=1);content.grid_rowconfigure(0,weight=1)
         for key in ('voice','mic','apps','app'):
@@ -648,24 +712,24 @@ class NoxApp:
         elif key=='apps':self.refresh_programs()
 
     def build_voice(self,pg):
-        pg.grid_columnconfigure(0,weight=1,minsize=205);pg.grid_columnconfigure(1,weight=1,minsize=250)
+        pg.grid_columnconfigure(0,weight=1,minsize=self.px(205));pg.grid_columnconfigure(1,weight=1,minsize=self.px(250))
         pg.grid_rowconfigure(0,weight=1)
-        left=self.card(pg);left.grid(row=0,column=0,sticky='nsew',padx=(0,12))
-        self.label(left,'Голоса',14,FG,bold=True).pack(anchor='w',padx=15,pady=(14,5))
-        self.label(left,'Только выбранная модель скачивается.',10,MUTED,wraplength=230).pack(anchor='w',padx=15,pady=(0,10))
+        left=self.card(pg);left.grid(row=0,column=0,sticky='nsew',padx=self.px((0,12)))
+        self.label(left,'Голоса',14,FG,bold=True).pack(anchor='w',padx=self.px(15),pady=self.px((14,5)))
+        self.label(left,'Только выбранная модель скачивается.',10,MUTED,wraplength=self.px(230)).pack(anchor='w',padx=self.px(15),pady=self.px((0,10)))
         self.voice_keys=list(voices.VOICES)
-        self.voice_list=self.listbox(left,height=8);self.voice_list.pack(fill='both',expand=True,padx=12,pady=(0,12))
+        self.voice_list=self.listbox(left,height=8);self.voice_list.pack(fill='both',expand=True,padx=self.px(12),pady=self.px((0,12)))
         self.voice_list.bind('<<ListboxSelect>>',lambda _:self.voice_selection())
-        right=self.card(pg);right.grid(row=0,column=1,sticky='nsew',padx=(0,0))
-        self.voice_name=self.label(right,'',17,FG,bold=True,wraplength=260);self.voice_name.pack(anchor='w',padx=17,pady=(18,8))
-        self.voice_detail=self.label(right,'',11,MUTED,wraplength=260,justify='left');self.voice_detail.pack(anchor='w',padx=17,pady=(0,12))
+        right=self.card(pg);right.grid(row=0,column=1,sticky='nsew',padx=self.px((0,0)))
+        self.voice_name=self.label(right,'',17,FG,bold=True,wraplength=self.px(260));self.voice_name.pack(anchor='w',padx=self.px(17),pady=self.px((18,8)))
+        self.voice_detail=self.label(right,'',11,MUTED,wraplength=self.px(260),justify='left');self.voice_detail.pack(anchor='w',padx=self.px(17),pady=self.px((0,12)))
         self.voice_progress=ttk.Progressbar(right,style='Nox.Horizontal.TProgressbar',mode='determinate',maximum=100)
-        self.voice_progress.pack(fill='x',padx=17,pady=(0,10))
-        self.voice_dl_text=self.label(right,'',10,MUTED,wraplength=260,justify='left');self.voice_dl_text.pack(anchor='w',padx=17,pady=(0,10))
-        self.voice_use=self.button(right,'Использовать',self.choose_voice,True);self.voice_use.pack(fill='x',padx=17,pady=(0,8))
-        self.button(right,'Послушать образец',self.preview_voice).pack(fill='x',padx=17,pady=(0,8))
-        self.button(right,'Проверить текущий голос',lambda:self.speaker.say('Я Нокс. Все системы в норме. Чем могу помочь?')).pack(fill='x',padx=17,pady=(0,8))
-        self.check(right,'Озвучивать ответы',self.voice_var,self.change_voice).pack(anchor='w',padx=16,pady=(3,12))
+        self.voice_progress.pack(fill='x',padx=self.px(17),pady=self.px((0,10)))
+        self.voice_dl_text=self.label(right,'',10,MUTED,wraplength=self.px(260),justify='left');self.voice_dl_text.pack(anchor='w',padx=self.px(17),pady=self.px((0,10)))
+        self.voice_use=self.button(right,'Использовать',self.choose_voice,True);self.voice_use.pack(fill='x',padx=self.px(17),pady=self.px((0,8)))
+        self.button(right,'Послушать образец',self.preview_voice).pack(fill='x',padx=self.px(17),pady=self.px((0,8)))
+        self.button(right,'Проверить текущий голос',lambda:self.speaker.say('Я Нокс. Все системы в норме. Чем могу помочь?')).pack(fill='x',padx=self.px(17),pady=self.px((0,8)))
+        self.check(right,'Озвучивать ответы',self.voice_var,self.change_voice).pack(anchor='w',padx=self.px(16),pady=self.px((3,12)))
 
     def refresh_voice(self):
         if not hasattr(self,'voice_list'):return
@@ -712,20 +776,20 @@ class NoxApp:
 
     def build_mic(self,pg):
         pg.grid_columnconfigure(0,weight=1);pg.grid_rowconfigure(1,weight=1)
-        card=self.card(pg);card.grid(row=0,column=0,sticky='ew',pady=(0,10))
-        self.label(card,'Распознавание речи',14,FG,bold=True).pack(anchor='w',padx=15,pady=(14,6))
-        self.mic_detail=self.label(card,'Микрофон выключен',10,MUTED,wraplength=630);self.mic_detail.pack(anchor='w',padx=15,pady=(0,7))
+        card=self.card(pg);card.grid(row=0,column=0,sticky='ew',pady=self.px((0,10)))
+        self.label(card,'Распознавание речи',14,FG,bold=True).pack(anchor='w',padx=self.px(15),pady=self.px((14,6)))
+        self.mic_detail=self.label(card,'Микрофон выключен',10,MUTED,wraplength=self.px(630));self.mic_detail.pack(anchor='w',padx=self.px(15),pady=self.px((0,7)))
         self.mic_meter=ttk.Progressbar(card,style='Nox.Horizontal.TProgressbar',mode='determinate',maximum=100)
-        self.mic_meter.pack(fill='x',padx=15,pady=(0,9))
-        row=tk.Frame(card,bg=PANEL);row.pack(fill='x',padx=15,pady=(0,8))
+        self.mic_meter.pack(fill='x',padx=self.px(15),pady=self.px((0,9)))
+        row=tk.Frame(card,bg=PANEL);row.pack(fill='x',padx=self.px(15),pady=self.px((0,8)))
         self.button(row,'Вкл. / выкл. микрофон',self.toggle_mic,compact=True).pack(side='left')
-        self.button(row,'Обучить имя «Нокс»',self.train_name,True,compact=True).pack(side='left',padx=8)
-        self.calibration_text=self.label(card,'',10,MUTED,wraplength=630);self.calibration_text.pack(anchor='w',padx=15,pady=(0,10))
+        self.button(row,'Обучить имя «Нокс»',self.train_name,True,compact=True).pack(side='left',padx=self.px(8))
+        self.calibration_text=self.label(card,'',10,MUTED,wraplength=self.px(630));self.calibration_text.pack(anchor='w',padx=self.px(15),pady=self.px((0,10)))
         card=self.card(pg);card.grid(row=1,column=0,sticky='nsew')
-        self.label(card,'Запомненные исправления речи',14,FG,bold=True).pack(anchor='w',padx=15,pady=(12,3))
-        self.label(card,'Когда Нокс предлагает программу, нажми «Запомнить и открыть». Исправления остаются только на ноутбуке.',10,MUTED,wraplength=600,justify='left').pack(anchor='w',padx=15,pady=(0,8))
-        self.corrections_list=self.listbox(card,height=4);self.corrections_list.pack(fill='both',expand=True,padx=15,pady=(0,9))
-        self.button(card,'Удалить исправление',self.remove_correction,compact=True).pack(anchor='w',padx=15,pady=(0,12))
+        self.label(card,'Запомненные исправления речи',14,FG,bold=True).pack(anchor='w',padx=self.px(15),pady=self.px((12,3)))
+        self.label(card,'Когда Нокс предлагает программу, нажми «Запомнить и открыть». Исправления остаются только на ноутбуке.',10,MUTED,wraplength=self.px(600),justify='left').pack(anchor='w',padx=self.px(15),pady=self.px((0,8)))
+        self.corrections_list=self.listbox(card,height=4);self.corrections_list.pack(fill='both',expand=True,padx=self.px(15),pady=self.px((0,9)))
+        self.button(card,'Удалить исправление',self.remove_correction,compact=True).pack(anchor='w',padx=self.px(15),pady=self.px((0,12)))
 
     def train_name(self):
         self.gate.cancel();self.conversation.clear();self.clear_clarification();self.listener.request_calibration()
@@ -746,21 +810,21 @@ class NoxApp:
 
     def build_apps(self,pg):
         pg.grid_columnconfigure(0,weight=1);pg.grid_rowconfigure(0,weight=1)
-        card=self.card(pg);card.grid(row=0,column=0,sticky='nsew',pady=(0,12))
-        self.label(card,'Свои программы и игры',14,FG,bold=True).pack(anchor='w',padx=15,pady=(14,4))
-        self.label(card,'Добавь свою программу, затем скажи «открой» и её название.',10,MUTED,wraplength=600).pack(anchor='w',padx=15,pady=(0,10))
-        self.program_list=self.listbox(card,height=5);self.program_list.pack(fill='both',expand=True,padx=15,pady=(0,10))
-        self.button(card,'Удалить выбранную',self.remove_program,compact=True).pack(anchor='w',padx=15,pady=(0,12))
+        card=self.card(pg);card.grid(row=0,column=0,sticky='nsew',pady=self.px((0,12)))
+        self.label(card,'Свои программы и игры',14,FG,bold=True).pack(anchor='w',padx=self.px(15),pady=self.px((14,4)))
+        self.label(card,'Добавь свою программу, затем скажи «открой» и её название.',10,MUTED,wraplength=self.px(600)).pack(anchor='w',padx=self.px(15),pady=self.px((0,10)))
+        self.program_list=self.listbox(card,height=5);self.program_list.pack(fill='both',expand=True,padx=self.px(15),pady=self.px((0,10)))
+        self.button(card,'Удалить выбранную',self.remove_program,compact=True).pack(anchor='w',padx=self.px(15),pady=self.px((0,12)))
         add=self.card(pg);add.grid(row=1,column=0,sticky='ew');add.grid_columnconfigure(1,weight=1)
-        self.label(add,'Добавить программу',13,FG,bold=True).grid(row=0,column=0,columnspan=3,sticky='w',padx=15,pady=(12,8))
+        self.label(add,'Добавить программу',13,FG,bold=True).grid(row=0,column=0,columnspan=3,sticky='w',padx=self.px(15),pady=self.px((12,8)))
         self.program_name=tk.StringVar();self.program_path=tk.StringVar()
-        self.label(add,'Фраза',10,MUTED).grid(row=1,column=0,sticky='w',padx=15,pady=5)
-        self.field(add,self.program_name).grid(row=1,column=1,columnspan=2,sticky='ew',padx=(0,15),ipady=6)
-        self.label(add,'Файл',10,MUTED).grid(row=2,column=0,sticky='w',padx=15,pady=7)
-        self.field(add,self.program_path).grid(row=2,column=1,sticky='ew',ipady=6)
-        self.button(add,'Обзор',self.browse_program,compact=True).grid(row=2,column=2,padx=(8,15))
-        self.program_status=self.label(add,'',10,MUTED,wraplength=410);self.program_status.grid(row=3,column=0,columnspan=2,sticky='w',padx=15,pady=(2,12))
-        self.button(add,'Добавить',self.add_program,True,compact=True).grid(row=3,column=2,padx=(8,15),pady=(2,12))
+        self.label(add,'Фраза',10,MUTED).grid(row=1,column=0,sticky='w',padx=self.px(15),pady=self.px(5))
+        self.field(add,self.program_name).grid(row=1,column=1,columnspan=2,sticky='ew',padx=self.px((0,15)),ipady=self.px(6))
+        self.label(add,'Файл',10,MUTED).grid(row=2,column=0,sticky='w',padx=self.px(15),pady=self.px(7))
+        self.field(add,self.program_path).grid(row=2,column=1,sticky='ew',ipady=self.px(6))
+        self.button(add,'Обзор',self.browse_program,compact=True).grid(row=2,column=2,padx=self.px((8,15)))
+        self.program_status=self.label(add,'',10,MUTED,wraplength=self.px(410));self.program_status.grid(row=3,column=0,columnspan=2,sticky='w',padx=self.px(15),pady=self.px((2,12)))
+        self.button(add,'Добавить',self.add_program,True,compact=True).grid(row=3,column=2,padx=self.px((8,15)),pady=self.px((2,12)))
 
     def refresh_programs(self):
         if not hasattr(self,'program_list'):return
@@ -787,21 +851,32 @@ class NoxApp:
 
     def build_app(self,pg):
         pg.grid_columnconfigure(0,weight=1)
-        card=self.card(pg);card.grid(row=0,column=0,sticky='ew',pady=(0,12))
-        self.label(card,'Работа в фоне',14,FG,bold=True).pack(anchor='w',padx=15,pady=(13,5))
+        card=self.card(pg);card.grid(row=0,column=0,sticky='ew',pady=self.px((0,12)))
+        self.label(card,'Работа в фоне',14,FG,bold=True).pack(anchor='w',padx=self.px(15),pady=self.px((13,5)))
         self.auto_var=tk.BooleanVar(value=bool(self.cfg['autostart']))
-        self.check(card,'Запускать при входе в Windows (свёрнутым)',self.auto_var,self.change_autostart).pack(anchor='w',padx=15,pady=7)
+        self.check(card,'Запускать при входе в Windows (свёрнутым)',self.auto_var,self.change_autostart).pack(anchor='w',padx=self.px(15),pady=self.px(7))
         self.animation_var=tk.BooleanVar(value=bool(self.cfg['animation']))
-        self.check(card,'Анимация цифрового ядра',self.animation_var,self.change_animation).pack(anchor='w',padx=15,pady=7)
-        self.label(card,'Когда окно скрыто или открыт другой раздел, анимация не рисуется.',10,MUTED,wraplength=600).pack(anchor='w',padx=15,pady=(0,12))
-        card=self.card(pg);card.grid(row=1,column=0,sticky='ew',pady=(0,12))
-        self.label(card,'Запуск и файлы',14,FG,bold=True).pack(anchor='w',padx=15,pady=(13,5))
-        self.label(card,'Создай Nox.exe с иконкой. Он запускает установленную программу без консоли.',10,MUTED,wraplength=600,justify='left').pack(anchor='w',padx=15,pady=(0,10))
-        row=tk.Frame(card,bg=PANEL);row.pack(fill='x',padx=15,pady=(0,9))
+        self.check(card,'Анимация цифрового ядра',self.animation_var,self.change_animation).pack(anchor='w',padx=self.px(15),pady=self.px(7))
+        performance=tk.Frame(card,bg=PANEL);performance.pack(fill='x',padx=self.px(15),pady=self.px((3,8)))
+        self.label(performance,'Анимация',10,MUTED).pack(side='left')
+        self.fps_var=tk.StringVar(value=str(self.cfg.get('animation_fps',60))+' FPS')
+        fps=ttk.Combobox(performance,textvariable=self.fps_var,values=('30 FPS','60 FPS'),state='readonly',width=8)
+        fps.pack(side='left',padx=self.px((9,18)));fps.bind('<<ComboboxSelected>>',self.change_fps)
+        self.label(performance,'Масштаб',10,MUTED).pack(side='left')
+        selected=self.cfg.get('interface_scale','auto')
+        self.scale_var=tk.StringVar(value='Авто' if selected=='auto' else f'{selected}%')
+        zoom=ttk.Combobox(performance,textvariable=self.scale_var,values=('Авто','90%','100%','110%','125%','150%'),state='readonly',width=8)
+        zoom.pack(side='left',padx=self.px(9));zoom.bind('<<ComboboxSelected>>',self.change_scale)
+        self.scale_note=self.label(card,'Масштаб применяется после перезапуска. В фоне анимация останавливается.',10,MUTED,wraplength=self.px(600),justify='left')
+        self.scale_note.pack(anchor='w',padx=self.px(15),pady=self.px((0,12)))
+        card=self.card(pg);card.grid(row=1,column=0,sticky='ew',pady=self.px((0,12)))
+        self.label(card,'Запуск и файлы',14,FG,bold=True).pack(anchor='w',padx=self.px(15),pady=self.px((13,5)))
+        self.label(card,'Создай Nox.exe с иконкой. Он запускает установленную программу без консоли.',10,MUTED,wraplength=self.px(600),justify='left').pack(anchor='w',padx=self.px(15),pady=self.px((0,10)))
+        row=tk.Frame(card,bg=PANEL);row.pack(fill='x',padx=self.px(15),pady=self.px((0,9)))
         self.exe_button=self.button(row,'Создать Nox.exe',self.make_launcher,True,compact=True);self.exe_button.pack(side='left')
-        self.button(row,'Папка приложения',lambda:self.open_folder(BASE),compact=True).pack(side='left',padx=7)
+        self.button(row,'Папка приложения',lambda:self.open_folder(BASE),compact=True).pack(side='left',padx=self.px(7))
         self.button(row,'Папка данных',lambda:self.open_folder(DATA),compact=True).pack(side='left')
-        self.app_status=self.label(card,'',10,MUTED,wraplength=600,justify='left');self.app_status.pack(anchor='w',padx=15,pady=(0,11))
+        self.app_status=self.label(card,'',10,MUTED,wraplength=self.px(600),justify='left');self.app_status.pack(anchor='w',padx=self.px(15),pady=self.px((0,11)))
         self.open_folder=lambda path:self.safe_open_folder(path)
 
     def safe_open_folder(self,path):
@@ -810,6 +885,16 @@ class NoxApp:
 
     def change_animation(self):
         self.cfg['animation']=bool(self.animation_var.get());self.persist()
+
+    def change_fps(self,_=None):
+        self.cfg['animation_fps']=60 if self.fps_var.get()=='60 FPS' else 30
+        self.frame_due=None;self.persist()
+
+    def change_scale(self,_=None):
+        selected=self.scale_var.get()
+        self.cfg['interface_scale']='auto' if selected=='Авто' else int(selected.rstrip('%'))
+        self.persist()
+        self.scale_note.configure(text='Масштаб сохранён. Закрой Нокс через «Выход» и запусти снова.',fg=GOLD)
 
     def change_autostart(self):
         try:
@@ -825,18 +910,18 @@ class NoxApp:
 
     def build_updates(self,pg):
         pg.grid_columnconfigure(0,weight=1);pg.grid_rowconfigure(1,weight=1)
-        card=self.card(pg);card.grid(row=0,column=0,sticky='ew',pady=(0,12))
-        self.label(card,'Установленная версия',10,MUTED).pack(anchor='w',padx=18,pady=(15,3))
-        self.label(card,'Nox '+updater.current_version(BASE),22,GOLD,bold=True).pack(anchor='w',padx=18,pady=(0,12))
-        self.update_status=self.label(card,'Новые версии скачиваются только по запросу.',11,MUTED,wraplength=600,justify='left')
-        self.update_status.pack(anchor='w',padx=18,pady=(0,10))
-        self.update_check=self.button(card,'Проверить обновления',self.check_update,True);self.update_check.pack(anchor='w',padx=18,pady=(0,16))
+        card=self.card(pg);card.grid(row=0,column=0,sticky='ew',pady=self.px((0,12)))
+        self.label(card,'Установленная версия',10,MUTED).pack(anchor='w',padx=self.px(18),pady=self.px((15,3)))
+        self.label(card,'Nox '+updater.current_version(BASE),22,GOLD,bold=True).pack(anchor='w',padx=self.px(18),pady=self.px((0,12)))
+        self.update_status=self.label(card,'Новые версии скачиваются только по запросу.',11,MUTED,wraplength=self.px(600),justify='left')
+        self.update_status.pack(anchor='w',padx=self.px(18),pady=self.px((0,10)))
+        self.update_check=self.button(card,'Проверить обновления',self.check_update,True);self.update_check.pack(anchor='w',padx=self.px(18),pady=self.px((0,16)))
         card=self.card(pg);card.grid(row=1,column=0,sticky='nsew')
-        self.label(card,'Что нового',13,FG,bold=True).pack(anchor='w',padx=18,pady=(15,7))
+        self.label(card,'Что нового',13,FG,bold=True).pack(anchor='w',padx=self.px(18),pady=self.px((15,7)))
         self.update_notes=tk.Text(card,bg=PANEL,fg=FG,font=(FONT,11),wrap='word',relief='flat',bd=0,height=4,highlightthickness=0,state='disabled')
-        self.update_notes.pack(fill='both',expand=True,padx=18,pady=(0,10))
+        self.update_notes.pack(fill='both',expand=True,padx=self.px(18),pady=self.px((0,10)))
         self.update_install=self.button(card,'Установить и перезапустить',self.install_update,True)
-        self.update_install.pack(anchor='w',padx=18,pady=(0,14));self.update_install.configure(state='disabled')
+        self.update_install.pack(anchor='w',padx=self.px(18),pady=self.px((0,14)));self.update_install.configure(state='disabled')
         self.set_update_notes('После проверки здесь появится описание доступной версии.')
 
     def set_update_notes(self,text):
@@ -848,11 +933,19 @@ class NoxApp:
         return 'loading' if self.mic_on else 'idle'
     def animate_orb(self):
         if self.closing:return
-        visible=self.root.state()=='normal' and self.canvas.winfo_ismapped()
+        visible=self.root.state() in ('normal','zoomed') and self.canvas.winfo_ismapped()
         animate=bool(self.cfg.get('animation',True))
+        now=time.monotonic()
         if visible:
-            self.orb.draw(self.orb_state(),time.monotonic()-self.anim_origin,self.listener.level,animate=animate)
-        self.root.after((42 if self.orb_state() in ('armed','speaking') else 50) if visible and animate else 450,self.animate_orb)
+            self.orb.draw(self.orb_state(),now-self.anim_origin,self.listener.level,animate=animate)
+        if visible and animate:
+            step=1/self.cfg.get('animation_fps',60)
+            due=self.frame_due
+            self.frame_due=now+step if due is None or now-due>step else due+step
+            delay=max(1,math.ceil((self.frame_due-time.monotonic())*1000))
+        else:
+            self.frame_due=None;delay=180 if visible else 250
+        self.root.after(delay,self.animate_orb)
     def clear_log(self):
         self.logbox.configure(state='normal');self.logbox.delete('1.0','end');self.logbox.configure(state='disabled');self.log_entries=0
 
@@ -921,7 +1014,7 @@ class NoxApp:
         elif a=='ask_app':actions=[('YouTube','ютуб',False),('Браузер','браузер',False),('Блокнот','блокнот',False)]
         if not actions:self.clarify_frame.grid_remove();return
         for i,(label,text,remember) in enumerate(actions):
-            self.button(self.clarify_frame,label,lambda t=text,r=remember:self.choose_clarification(t,r),primary=i==0,compact=True).pack(side='left',padx=(0,5))
+            self.button(self.clarify_frame,label,lambda t=text,r=remember:self.choose_clarification(t,r),primary=i==0,compact=True).pack(side='left',padx=self.px((0,5)))
         self.clarify_frame.grid()
 
     def choose_clarification(self,text,remember=False):
@@ -1056,31 +1149,32 @@ class NoxApp:
                 del self.timers[key];self.root.bell();self.reply(f'{label}: время вышло.');self.show();self.page('home')
         timer_lines=self.timer_text().splitlines();shown=timer_lines[:2]
         if len(timer_lines)>2:shown.append(f'Ещё таймеров: {len(timer_lines)-2}')
-        self.timer_label.configure(text='\n'.join(shown))
+        update_text(self.timer_label,'\n'.join(shown))
         if self.listener.calibrating:
-            self.status.configure(text='Обучение имени');self.sub.configure(text='Произнеси «Нокс» и сделай паузу')
+            update_text(self.status,'Обучение имени');update_text(self.sub,'Произнеси «Нокс» и сделай паузу')
         elif self.speaker.busy.is_set():
-            self.status.configure(text='Отвечаю');self.sub.configure(text='Распознавание временно на паузе' if self.mic_on else 'Микрофон выключен')
+            update_text(self.status,'Отвечаю');update_text(self.sub,'Распознавание временно на паузе' if self.mic_on else 'Микрофон выключен')
         elif self.mic_ready:
-            if self.gate.active():self.status.configure(text='Слушаю команду');self.sub.configure(text='Скажи команду')
-            else:self.status.configure(text='Ожидаю «Нокс»');self.sub.configure(text='Распознавание речи на устройстве')
+            if self.gate.active():update_text(self.status,'Слушаю команду');update_text(self.sub,'Скажи команду')
+            else:update_text(self.status,'Ожидаю «Нокс»');update_text(self.sub,'Распознавание речи на устройстве')
         elif self.mic_on:
-            self.status.configure(text='Подключение микрофона…');self.sub.configure(text='Загрузка локальной модели')
+            update_text(self.status,'Подключение микрофона…');update_text(self.sub,'Загрузка локальной модели')
         else:
-            self.status.configure(text='Микрофон выключен');self.sub.configure(text='Команды доступны с клавиатуры')
+            update_text(self.status,'Микрофон выключен');update_text(self.sub,'Команды доступны с клавиатуры')
         ready=self.mic_ready and self.mic_on
-        self.header_status.configure(text='● Микрофон включён' if ready else '● Подключение…' if self.mic_on else '● Микрофон выключен',
+        update_text(self.header_status,'● Микрофон включён' if ready else '● Подключение…' if self.mic_on else '● Микрофон выключен',
                                      fg=GREEN if ready else GOLD if self.mic_on else MUTED)
-        self.mic_detail.configure(text=self.status.cget('text'))
-        self.mic_meter['value']=self.listener.level*100 if self.mic_on else 0
+        update_text(self.mic_detail,self.status.cget('text'))
+        level=self.listener.level*100 if self.mic_on else 0
+        if abs(float(self.mic_meter['value'])-level)>1:self.mic_meter['value']=level
         if self.conversation.pending and now>=self.conversation.until:
             self.conversation.clear();self.clear_clarification()
-        if now>=self.next_stats and self.root.state()=='normal':
+        if now>=self.next_stats and self.root.state() in ('normal','zoomed'):
             self.next_stats=now+4
             try:
                 import psutil
                 cpu=psutil.cpu_percent(interval=None);ram=psutil.virtual_memory()
-                self.sys_footer.configure(text=f'CPU {cpu:.0f}%   ·   RAM {ram.percent:.0f}%   ·   Локально')
+                update_text(self.sys_footer,f'CPU {cpu:.0f}%   ·   RAM {ram.percent:.0f}%   ·   Локально')
             except Exception:pass
         self.root.after(300,self.tick)
     def start_search(self,query):
@@ -1182,7 +1276,11 @@ class NoxApp:
         if self.tray_ready:self.root.withdraw()
         else:self.root.iconify()
     def quit(self):
-        self.closing=True;self.listener.stop();self.speaker.close();
+        self.closing=True
+        for job in self.root.tk.splitlist(self.root.tk.call('after','info')):
+            try:self.root.after_cancel(job)
+            except tk.TclError:pass
+        self.listener.stop();self.speaker.close();
         if self.tray:
             try:self.tray.stop()
             except Exception:pass
@@ -1270,6 +1368,7 @@ def main():
     if ctypes.get_last_error()==183:
         kernel.CloseHandle(mutex);return
     try:
+        enable_native_dpi()
         root=tk.Tk();NoxApp(root);root.mainloop()
     finally: kernel.CloseHandle(mutex)
 if __name__=='__main__':

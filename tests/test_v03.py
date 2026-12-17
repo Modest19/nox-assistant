@@ -2,7 +2,7 @@ import unittest
 import numpy as np
 from core import route,Intent,WakeGate
 from wake import features,distance,calibrate,matches,Segmenter
-from orb import frame_index,CELL,FRAMES
+from orb import frame_index,CELL,FRAMES,COLS,ROWS
 from pathlib import Path
 from PIL import Image
 
@@ -27,6 +27,6 @@ class NewFeatures(unittest.TestCase):
         for _ in range(3):self.assertIsNone(seg.feed(quiet,0))
         self.assertIsNotNone(seg.feed(quiet,0))
     def test_atlas(self):
-        self.assertEqual(frame_index(0),0);self.assertEqual(frame_index(2.5),0);self.assertEqual(frame_index(.5),12)
-        with Image.open(Path(__file__).parent.parent/'assets'/'orb-atlas.png') as im:self.assertEqual(im.size,(CELL*10,CELL*6));im.verify()
+        self.assertEqual(frame_index(0),0);self.assertEqual(frame_index(2),0);self.assertEqual(frame_index(.5),30)
+        with Image.open(Path(__file__).parent.parent/'assets'/'orb-atlas.png') as im:self.assertEqual(im.size,(CELL*COLS,CELL*ROWS));im.verify()
 if __name__=='__main__':unittest.main()
