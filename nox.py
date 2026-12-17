@@ -8,7 +8,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
 from core import (Conversation, WakeGate, normalize, route, strip_wake, APP_NAMES, Intent,
-                  speech_alternatives, grammar_phrases, speech_proposal, clean_command, learned_app, format_duration)
+                  speech_alternatives, grammar_phrases, speech_proposal, clean_command, learned_app, format_duration, BRAIN_MODELS, BRAIN_SCHEMA, brain_result, brain_messages)
 from urllib.parse import quote_plus
 import updater
 import setup_voice as voices
@@ -20,7 +20,7 @@ MODEL=BASE/'models'/'vosk-model-small-ru-0.22'
 CONFIG=DATA/'settings.json'
 BG='#101216'; RAIL='#171d19'; PANEL='#1a201d'; PANEL2='#293129'; BORDER='#343c34'; FG='#e8e8dc'; MUTED='#a6afa3'; GOLD='#e7c68b'; GREEN='#9ec6a6'; RED='#ee9b87'
 FONT='Segoe UI' if os.name=='nt' else 'DejaVu Sans'
-DEFAULT={'mic':False,'voice':True,'custom_apps':{},'autostart':False,'animation':True,'animation_fps':60,'interface_scale':'auto','wake_profile':None,'voice_id':voices.DEFAULT_VOICE,'speech_aliases':{}}
+DEFAULT={'mic':False,'voice':True,'custom_apps':{},'autostart':False,'animation':True,'animation_fps':60,'interface_scale':'auto','brain_enabled':False,'brain_model':'qwen3:1.7b','wake_profile':None,'voice_id':voices.DEFAULT_VOICE,'speech_aliases':{}}
 HELP=[('Новые команды','Покажи состояние системы · Поставь громкость на 40 процентов · Сколько будет 12 умножить на 17 · Повтори ответ · Открой настройки Нокса'),('Время и состояние','Сколько времени? · Какое сегодня число? · Заряд батареи'),('Программы','Открой калькулятор · Запусти блокнот · Открой YouTube'),('Мультимедиа','Громче · Тише · Выключи звук · Пауза · Следующий трек'),('Таймеры','Таймер на пять минут · Напомни через 10 минут сделать перерыв · Отмени таймеры'),('Поиск','Найди файл механика · Найди на Ютубе музыку · Загугли погоду · Сделай скриншот'),('Управление','Заблокируй компьютер · Отключи микрофон · Покажи команды')]
 KEYS={'volume_up':0xAF,'volume_down':0xAE,'mute_toggle':0xAD,'play_pause':0xB3,'next':0xB0,'previous':0xB1}
 
@@ -29,6 +29,8 @@ def load_config():
         obj=json.loads(CONFIG.read_text(encoding='utf-8'))
         if not isinstance(obj,dict): return DEFAULT.copy()
         cfg=DEFAULT|obj
+        if cfg.get('brain_model') not in BRAIN_MODELS:cfg['brain_model']='qwen3:1.7b'
+        cfg['brain_enabled']=cfg.get('brain_enabled') is True
         if cfg.get('animation_fps') not in (30,60):cfg['animation_fps']=60
         if cfg.get('interface_scale') not in ('auto',90,100,110,125,150):cfg['interface_scale']='auto'
         if not isinstance(cfg.get('custom_apps'),dict): cfg['custom_apps']={}
@@ -75,6 +77,46 @@ def media(action):
     for _ in range(2 if action.startswith('volume_') else 1):
         ctypes.windll.user32.keybd_event(key,0,0,0); ctypes.windll.user32.keybd_event(key,0,2,0)
 
+def nox_icon_image(size=256):
+    """Same original mark at every Windows icon size, rasterized with antialiasing."""
+    from PIL import Image,ImageDraw
+    n=max(128,size*3)
+    im=Image.new('RGBA',(n,n),(0,0,0,0));d=ImageDraw.Draw(im)
+    def xy(a,b,c,e):return tuple(round(x*n/256) for x in (a,b,c,e))
+    def stroke(v):return max(1,round(v*n/256))
+    d.rounded_rectangle(xy(5,5,251,251),radius=stroke(36),fill=(18,23,20,255))
+    d.ellipse(xy(41,41,215,215),outline=(231,198,139,255),width=stroke(13))
+    d.arc(xy(23,23,233,233),start=205,end=327,fill=(231,198,139,255),width=stroke(8))
+    d.arc(xy(68,68,188,188),start=25,end=285,fill=(139,168,132,255),width=stroke(6))
+    d.ellipse(xy(166,34,197,65),fill=(255,226,164,255))
+    return im.resize((size,size),Image.Resampling.LANCZOS)
+
+def set_windows_app_identity():
+    """Give the real Python GUI a stable Windows shell identity, separate from Python."""
+    if os.name!='nt':return
+    try:
+        from ctypes import wintypes
+        fn=ctypes.WinDLL('shell32',use_last_error=True).SetCurrentProcessExplicitAppUserModelID
+        fn.argtypes=[wintypes.LPCWSTR];fn.restype=ctypes.c_long
+        fn('Nox.DesktopAssistant')
+    except (AttributeError,OSError):pass
+
+def set_nox_window_icon(root):
+    from PIL import ImageTk
+    root._nox_icons=[ImageTk.PhotoImage(nox_icon_image(size),master=root) for size in (16,24,32,48,64)]
+    root.iconphoto(True,*root._nox_icons)
+    if os.name=='nt':
+        try:
+            DATA.mkdir(parents=True,exist_ok=True)
+            path=DATA/'nox.ico'
+            image=nox_icon_image(256)
+            stream=io.BytesIO();image.save(stream,format='ICO',sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])
+            data=stream.getvalue()
+            if not path.is_file() or path.read_bytes()!=data:
+                temporary=DATA/'nox.ico.tmp';temporary.write_bytes(data);os.replace(temporary,path)
+            root.iconbitmap(default=str(path))
+        except (OSError,tk.TclError):pass
+
 def launcher_icon(stub):
     """Replace the bundled launcher's icon resources in place, leaving its code intact."""
     import struct
@@ -113,11 +155,7 @@ def launcher_icon(stub):
         w,h,_,_,_,_,_,ident=struct.unpack_from('<BBBBHHIH',data,pos)
         w=w or 256;h=h or 256
         leaf_off,ico_off,maxsize=leaf(directory(icons,ident))
-        im=Image.new('RGB',(w,h),(18,23,20));d=ImageDraw.Draw(im)
-        def rect(a,b,c,e):return tuple(round(t*w/256) for t in (a,b,c,e))
-        d.ellipse(rect(35,35,221,221),outline=(231,198,139),width=max(1,w//20))
-        d.arc(rect(19,19,237,237),205,327,fill=(231,198,139),width=max(1,w//30))
-        d.ellipse(rect(166,34,197,65),fill=(255,226,164))
+        im=nox_icon_image(max(w,h)).resize((w,h)).convert('RGB')
         out=io.BytesIO();im.save(out,format='PNG',optimize=True);blob=out.getvalue()
         if len(blob)>maxsize:continue
         data[ico_off:ico_off+maxsize]=blob+b'\0'*(maxsize-len(blob))
@@ -423,14 +461,103 @@ def update_text(widget,text,**options):
     changes={k:v for k,v in {'text':text,**options}.items() if str(widget.cget(k))!=str(v)}
     if changes:widget.configure(**changes)
 
+class OllamaCall:
+    """One bounded local request, with no proxy, redirects, API keys or cloud endpoint."""
+    HOST='127.0.0.1';PORT=11434
+    def __init__(self):
+        self.cancelled=threading.Event();self.connection=None
+    def cancel(self):
+        import socket
+        self.cancelled.set()
+        try:
+            sock=self.connection.sock if self.connection else None
+            if sock:sock.shutdown(socket.SHUT_RDWR)
+        except OSError:pass
+    def request(self,path,payload=None,stream=False,timeout=8):
+        import http.client
+        if path not in ('/api/tags','/api/pull','/api/chat'):raise ValueError('Invalid local API path')
+        if self.cancelled.is_set():raise InterruptedError('Отменено')
+        conn=http.client.HTTPConnection(self.HOST,self.PORT,timeout=timeout);self.connection=conn
+        try:
+            body=None if payload is None else json.dumps(payload,ensure_ascii=False).encode('utf-8')
+            conn.request('GET' if body is None else 'POST',path,body=body,
+                         headers={'Content-Type':'application/json','Accept':'application/json'})
+            response=conn.getresponse()
+            if response.status!=200:
+                data=response.read(32768)
+                try:message=json.loads(data).get('error','')
+                except (ValueError,AttributeError):message=''
+                raise RuntimeError(f'Ollama: HTTP {response.status}'+(' — '+str(message)[:250] if message else ''))
+            if stream:
+                while not self.cancelled.is_set():
+                    line=response.readline(65537)
+                    if not line:break
+                    if len(line)>65536:raise ValueError('Слишком длинный ответ Ollama')
+                    event=json.loads(line)
+                    if not isinstance(event,dict):raise ValueError('Некорректный ответ Ollama')
+                    if event.get('error'):raise RuntimeError(str(event['error'])[:250])
+                    yield event
+                if self.cancelled.is_set():raise InterruptedError('Отменено')
+            else:
+                data=response.read(262145)
+                if len(data)>262144:raise ValueError('Слишком большой ответ Ollama')
+                obj=json.loads(data)
+                if not isinstance(obj,dict):raise ValueError('Некорректный ответ Ollama')
+                yield obj
+        except (ConnectionRefusedError,ConnectionResetError,TimeoutError,OSError) as exc:
+            if self.cancelled.is_set():raise InterruptedError('Отменено') from exc
+            raise RuntimeError('Ollama не отвечает. Убедись, что она установлена и запущена.') from exc
+        finally:
+            conn.close();self.connection=None
+
+    def models(self):
+        obj=next(self.request('/api/tags'))
+        return frozenset(x.get('name') or x.get('model') for x in obj.get('models',[]) if isinstance(x,dict))
+
+    def pull(self,model,progress):
+        if model not in BRAIN_MODELS:raise ValueError('Неизвестная модель')
+        parts={};last=0;success=False
+        for event in self.request('/api/pull',{'model':model,'stream':True},stream=True,timeout=180):
+            digest=event.get('digest');total=event.get('total');completed=event.get('completed')
+            if isinstance(digest,str) and type(total)==int and type(completed)==int and 0<=completed<=total:
+                parts[digest]=(completed,total)
+            status=str(event.get('status',''))[:150]
+            now=time.monotonic()
+            if now-last>=.25 or status=='success':
+                last=now;progress(sum(x[0] for x in parts.values()),sum(x[1] for x in parts.values()),status)
+            if status=='success':success=True;break
+        if not success:raise RuntimeError('Загрузка прервалась. Можно повторить.')
+
+    def chat(self,model,text,history,aliases,last_reply):
+        if model not in BRAIN_MODELS:raise ValueError('Неизвестная модель')
+        payload={'model':model,'messages':brain_messages(text,history,aliases,last_reply),
+                 'stream':True,'format':BRAIN_SCHEMA,'keep_alive':'45s',
+                 'options':{'num_ctx':2048,'num_predict':300,'num_thread':3,'num_gpu':0,'temperature':.2}}
+        if model=='qwen3:1.7b':payload['think']=False
+        pieces=[];length=0;done=False
+        for event in self.request('/api/chat',payload,stream=True,timeout=180):
+            msg=event.get('message',{})
+            if not isinstance(msg,dict):raise ValueError('Некорректное сообщение Ollama')
+            content=msg.get('content','')
+            if not isinstance(content,str):raise ValueError('Некорректное сообщение Ollama')
+            length+=len(content)
+            if length>6000:raise ValueError('Ответ слишком длинный')
+            pieces.append(content)
+            if event.get('done'):
+                done=True;break
+        if not done:raise RuntimeError('Модель не завершила ответ')
+        return brain_result(''.join(pieces),aliases)
+
 class NoxApp:
     def __init__(self,root):
         self.root=root; self.cfg=load_config(); self.events=queue.Queue(); self.gate=WakeGate(); self.speaker=Speaker(self.events,self.cfg['voice_id']); self.listener=Listener(self.events,self.speaker,self.cfg.get('wake_profile'))
         self.mic_on=False; self.mic_ready=False; self.waiting=False; self.timers={}; self.timer_serial=0; self.tray=None; self.tray_ready=False; self.closing=False; self.searching=False; self.conversation=Conversation(); self.updating=False; self.followup=False; self.voice_downloading=False; self.voice_refresh=None; self.last_reply=''; self.last_app=None; self.pending_correction=None; self.update_offer_data=None; self.current_page='home'; self.next_stats=0; self.log_entries=0; self.launcher_building=False
+        self.brain_call=None;self.brain_check_call=None;self.brain_pull_call=None;self.brain_reachable=False;self.brain_models=set();self.brain_history=[]
         width,height,dpi=screen_metrics(root)
         self.ui_scale,initial,minimum=layout_metrics(width,height,dpi,self.cfg.get('interface_scale','auto'))
         root.tk.call('tk','scaling',self.ui_scale*96/72)
         root.title('Nox');root.geometry(f'{initial[0]}x{initial[1]}');root.minsize(*minimum);root.configure(bg=BG);root.protocol('WM_DELETE_WINDOW',self.hide)
+        set_nox_window_icon(root)
         self.frame_due=None;self.anim_visible=False
         self.anim_origin=time.monotonic(); self._ui(); self.setup_tray(); self.root.after(70,self.poll); self.root.after(500,self.tick); self.root.after(100,self.animate_orb)
         if self.cfg['mic']:self.root.after(350,self.enable_mic)
@@ -687,19 +814,19 @@ class NoxApp:
     def build_settings(self,pg):
         pg.grid_columnconfigure(0,weight=1);pg.grid_rowconfigure(1,weight=1)
         bar=tk.Frame(pg,bg=BG);bar.grid(row=0,column=0,sticky='ew',pady=self.px((0,12)))
-        for i,(key,title) in enumerate((('voice','Голос'),('mic','Микрофон'),('apps','Программы'),('app','Приложение'))):
+        for i,(key,title) in enumerate((('voice','Голос'),('mic','Микрофон'),('brain','Интеллект'),('apps','Программы'),('app','Приложение'))):
             bar.grid_columnconfigure(i,weight=1)
             b=tk.Button(bar,text=title,command=lambda k=key:self.settings_tab(k),font=(FONT,11),
                         bg=PANEL2,fg=MUTED,activebackground='#343b30',activeforeground=GOLD,
                         relief='flat',bd=0,highlightthickness=0,padx=self.px(10),pady=self.px(10),cursor='hand2')
-            b.grid(row=0,column=i,sticky='ew',padx=self.px((0,7) if i<3 else 0));self.settings_buttons[key]=b
+            b.grid(row=0,column=i,sticky='ew',padx=self.px((0,7) if i<4 else 0));self.settings_buttons[key]=b
         content=tk.Frame(pg,bg=BG);content.grid(row=1,column=0,sticky='nsew')
         content.grid_columnconfigure(0,weight=1);content.grid_rowconfigure(0,weight=1)
-        for key in ('voice','mic','apps','app'):
+        for key in ('voice','mic','brain','apps','app'):
             p=tk.Frame(content,bg=BG);p.grid(row=0,column=0,sticky='nsew');p.grid_remove();self.settings_tabs[key]=p
         self.build_voice(self.settings_tabs['voice']);self.build_mic(self.settings_tabs['mic'])
-        self.build_apps(self.settings_tabs['apps']);self.build_app(self.settings_tabs['app'])
-        self.settings_tab('voice')
+        self.build_brain(self.settings_tabs['brain']);self.build_apps(self.settings_tabs['apps']);self.build_app(self.settings_tabs['app'])
+        self.refresh_brain_status();self.settings_tab('voice')
 
     def settings_tab(self,key):
         self.current_settings=key
@@ -710,6 +837,144 @@ class NoxApp:
         if key=='voice':self.refresh_voice()
         elif key=='mic':self.refresh_corrections()
         elif key=='apps':self.refresh_programs()
+        elif key=='brain':self.check_brain()
+
+    def build_brain(self,pg):
+        pg.grid_columnconfigure(0,weight=1)
+        card=self.card(pg);card.grid(row=0,column=0,sticky='ew',pady=self.px((0,10)))
+        header=tk.Frame(card,bg=PANEL);header.pack(fill='x',padx=self.px(15),pady=self.px((9,4)))
+        self.label(header,'Локальный интеллект',14,FG,bold=True).pack(side='left')
+        self.button(header,'Сброс диалога',self.clear_brain_history,compact=True).pack(side='right')
+        self.brain_var=tk.BooleanVar(value=self.cfg['brain_enabled'])
+        self.check(card,'Включить локальный ИИ',self.brain_var,self.change_brain_enabled).pack(anchor='w',padx=self.px(15),pady=self.px((0,4)))
+        self.label(card,'Быстрые команды остаются прежними. ИИ понимает свободные фразы, а действия выполняет только после подтверждения.',10,MUTED,wraplength=self.px(580),justify='left').pack(anchor='w',padx=self.px(15),pady=self.px((0,10)))
+        card=self.card(pg);card.grid(row=1,column=0,sticky='ew',pady=self.px((0,10)))
+        self.label(card,'Модель и Ollama',13,FG,bold=True).pack(anchor='w',padx=self.px(15),pady=self.px((12,5)))
+        self.brain_model_var=tk.StringVar(value=self.brain_model_label(self.cfg['brain_model']))
+        self.brain_model_box=ttk.Combobox(card,textvariable=self.brain_model_var,state='readonly',
+            values=tuple(self.brain_model_label(k) for k in BRAIN_MODELS),font=(FONT,10))
+        self.brain_model_box.pack(fill='x',padx=self.px(15),pady=self.px((0,8)))
+        self.brain_model_box.bind('<<ComboboxSelected>>',self.change_brain_model)
+        self.brain_api_status=self.label(card,'Проверка Ollama…',10,MUTED,wraplength=self.px(570),justify='left')
+        self.brain_api_status.pack(anchor='w',padx=self.px(15),pady=self.px((0,7)))
+        row=tk.Frame(card,bg=PANEL);row.pack(fill='x',padx=self.px(15),pady=self.px((0,7)))
+        self.button(row,'Установить Ollama',lambda:webbrowser.open('https://ollama.com/download/windows'),compact=True).pack(side='left')
+        self.brain_check_button=self.button(row,'Проверить',self.check_brain,compact=True);self.brain_check_button.pack(side='left',padx=self.px(7))
+        self.brain_pull_button=self.button(row,'Скачать и включить',self.download_brain_model,True,compact=True);self.brain_pull_button.pack(side='left')
+        self.brain_progress=ttk.Progressbar(card,style='Nox.Horizontal.TProgressbar',mode='determinate',maximum=100)
+        self.brain_progress.pack(fill='x',padx=self.px(15),pady=self.px((0,5)))
+        self.brain_download_status=self.label(card,'',10,MUTED,wraplength=self.px(570),justify='left')
+        self.brain_download_status.pack(anchor='w',padx=self.px(15),pady=self.px((0,9)))
+        self.label(card,'Всё локально. Интернет нужен для загрузки; модель выгружается через 45 секунд без запросов.',10,MUTED,wraplength=self.px(570),justify='left').pack(anchor='w',padx=self.px(15),pady=self.px((0,9)))
+
+    @staticmethod
+    def brain_model_label(key):
+        name,size=BRAIN_MODELS[key];return f'{name} · {size}'
+
+    def change_brain_enabled(self):
+        self.cfg['brain_enabled']=bool(self.brain_var.get());self.persist()
+        if not self.cfg['brain_enabled']:
+            self.cancel_brain(silent=True);self.brain_history.clear()
+            if self.conversation.pending and self.conversation.pending.action=='ask_confirm_brain':
+                self.conversation.clear();self.gate.cancel();self.listener.disarm_command();self.followup=False;self.clear_clarification()
+        else:self.check_brain()
+        self.refresh_brain_status()
+
+    def change_brain_model(self,_=None):
+        key=next((k for k in BRAIN_MODELS if self.brain_model_label(k)==self.brain_model_var.get()),None)
+        if key and key!=self.cfg['brain_model']:
+            self.cancel_brain(silent=True);self.brain_history.clear()
+            self.cfg['brain_model']=key;self.persist()
+            if self.conversation.pending and self.conversation.pending.action=='ask_confirm_brain':
+                self.conversation.clear();self.clear_clarification()
+            self.brain_progress['value']=0;self.brain_download_status.configure(text='')
+        self.refresh_brain_status()
+
+    def check_brain(self):
+        if self.brain_check_call or self.closing:return
+        call=OllamaCall();self.brain_check_call=call
+        self.brain_check_button.configure(state='disabled');self.brain_api_status.configure(text='Проверяю локальную Ollama…',fg=MUTED)
+        def work():
+            try:self.events.put(('brain_checked',(call,call.models(),None)))
+            except Exception as e:self.events.put(('brain_checked',(call,None,str(e))))
+        threading.Thread(target=work,daemon=True,name='brain-check').start()
+
+    def refresh_brain_status(self):
+        if not hasattr(self,'brain_api_status'):return
+        model=self.cfg['brain_model'];installed=model in self.brain_models
+        if self.brain_pull_call:
+            self.brain_pull_button.configure(text='Отменить загрузку',state='normal')
+            self.brain_model_box.configure(state='disabled')
+        else:
+            self.brain_model_box.configure(state='readonly')
+            self.brain_pull_button.configure(text='Модель установлена' if installed else 'Скачать и включить',state='disabled' if installed or not self.brain_reachable else 'normal')
+        if self.brain_check_call:return
+        if not self.brain_reachable:
+            self.brain_api_status.configure(text='Ollama недоступна. Установи или запусти её и нажми «Проверить».',fg=MUTED)
+        elif installed:
+            self.brain_api_status.configure(text='● Модель готова · ИИ '+('включён' if self.cfg['brain_enabled'] else 'выключен'),fg=GREEN)
+        else:
+            self.brain_api_status.configure(text='● Ollama на связи · выбери и скачай модель',fg=GOLD)
+
+    def download_brain_model(self):
+        if self.brain_pull_call:
+            self.brain_pull_call.cancel()
+            self.brain_pull_button.configure(state='disabled')
+            self.brain_download_status.configure(text='Останавливаю загрузку…',fg=MUTED);return
+        if self.brain_call:
+            self.brain_download_status.configure(text='Дождись ответа или отмени его.',fg=GOLD);return
+        model=self.cfg['brain_model']
+        if not self.brain_reachable or model in self.brain_models:return
+        self.brain_progress['value']=0
+        self.brain_download_status.configure(text='Начинаю загрузку модели…',fg=MUTED)
+        call=OllamaCall();self.brain_pull_call=call;self.refresh_brain_status()
+        def work():
+            try:
+                call.pull(model,lambda done,total,status:self.events.put(('brain_progress',(call,done,total,status))))
+                installed=call.models()
+                if model not in installed:raise RuntimeError('Модель не появилась в Ollama. Попробуй проверить ещё раз.')
+                self.events.put(('brain_pulled',(call,model,installed,None)))
+            except Exception as e:self.events.put(('brain_pulled',(call,model,None,str(e))))
+        threading.Thread(target=work,daemon=True,name='brain-pull').start()
+
+    def clear_brain_history(self):
+        self.brain_history.clear()
+        if self.brain_call:self.cancel_brain(silent=True)
+        self.brain_download_status.configure(text='Память диалога очищена.',fg=MUTED)
+
+    def cancel_brain(self,silent=False):
+        if not self.brain_call:return
+        self.brain_call.cancel();self.brain_call=None
+        self.clear_clarification()
+        if not silent:self.reply('Хорошо, отменил.',False)
+
+    def start_brain(self,text):
+        if self.brain_pull_call:
+            self.reply('Сейчас скачиваю модель. Обычные команды доступны.',False);return
+        if self.brain_call:self.cancel_brain(silent=True)
+        model=self.cfg['brain_model'];call=OllamaCall();self.brain_call=call
+        history=list(self.brain_history);aliases=tuple(self.cfg['custom_apps']);last=self.last_reply
+        self.page('home');self.clear_clarification()
+        self.button(self.clarify_frame,'Отменить ответ',self.cancel_brain,compact=True).pack(side='left',padx=self.px((0,5)))
+        self.clarify_frame.grid()
+        self.status.configure(text='Думаю…');self.sub.configure(text='Локальный ИИ обрабатывает запрос')
+        def work():
+            try:self.events.put(('brain_reply',(call,text,call.chat(model,text,history,aliases,last),None)))
+            except Exception as e:self.events.put(('brain_reply',(call,text,None,str(e))))
+        threading.Thread(target=work,daemon=True,name='brain-chat').start()
+
+    def finish_brain(self,call,text,intent,error):
+        if call is not self.brain_call:return
+        self.brain_call=None;self.clear_clarification()
+        if error:
+            self.reply('Не получилось обратиться к локальному ИИ. '+error+' Проверь раздел «Интеллект».',False)
+            return
+        if intent.action=='brain_answer':
+            self.brain_history.extend(({'role':'user','content':text[:400]},{'role':'assistant','content':str(intent.value)[:400]}))
+            self.brain_history=self.brain_history[-6:];self.reply(intent.value)
+        elif intent.action=='ask_confirm_brain':
+            self.conversation.propose_brain(intent)
+            self.clarification_controls(intent);self.page('home');self.execute(intent)
 
     def build_voice(self,pg):
         pg.grid_columnconfigure(0,weight=1,minsize=self.px(205));pg.grid_columnconfigure(1,weight=1,minsize=self.px(250))
@@ -927,6 +1192,7 @@ class NoxApp:
     def set_update_notes(self,text):
         self.update_notes.configure(state='normal');self.update_notes.delete('1.0','end');self.update_notes.insert('1.0',text);self.update_notes.configure(state='disabled')
     def orb_state(self):
+        if self.brain_call:return 'loading'
         if self.speaker.busy.is_set():return 'speaking'
         if self.listener.calibrating:return 'armed'
         if self.mic_ready:return 'armed' if self.gate.active() else 'ready'
@@ -947,6 +1213,7 @@ class NoxApp:
             self.frame_due=None;delay=180 if visible else 250
         self.root.after(delay,self.animate_orb)
     def clear_log(self):
+        self.brain_history.clear();self.cancel_brain(silent=True)
         self.logbox.configure(state='normal');self.logbox.delete('1.0','end');self.logbox.configure(state='disabled');self.log_entries=0
 
     def log(self,who,text):
@@ -998,6 +1265,7 @@ class NoxApp:
         self.clarify_frame.grid_remove();self.pending_correction=None
 
     def cancel_clarification(self):
+        if self.brain_call:self.cancel_brain();return
         if self.conversation.pending:
             self.conversation.clear();self.gate.cancel();self.listener.disarm_command()
             self.followup=False;self.clear_clarification();self.reply('Отменено.',False)
@@ -1006,7 +1274,8 @@ class NoxApp:
         a=intent.action;v=intent.value
         for widget in self.clarify_frame.winfo_children():widget.destroy()
         actions=[]
-        if a=='ask_confirm_app':
+        if a=='ask_confirm_brain':actions=[('Выполнить','да',False),('Отмена','нет',False)]
+        elif a=='ask_confirm_app':
             actions=[('Да','да',False),('Нет','нет',False)]
             if self.pending_correction:actions.append(('Запомнить и открыть','да',True))
         elif a=='ask_scope':actions=[('На компьютере','на компьютере',False),('В интернете','в интернете',False),('На YouTube','на ютубе',False)]
@@ -1028,6 +1297,7 @@ class NoxApp:
         self.handle(text)
 
     def handle(self,text,alternatives=None,guess=''):
+        if self.brain_call:self.cancel_brain(silent=True)
         old_correction=self.pending_correction;pending=self.conversation.pending
         self.clear_clarification()
         self.log('Ты',text);aliases=tuple(self.cfg['custom_apps'])
@@ -1041,6 +1311,8 @@ class NoxApp:
             proposal=speech_proposal(text,alternatives,guess,aliases)
             if proposal:
                 intent=self.conversation.propose(proposal);self.pending_correction=(clean_command(text),proposal.value)
+        if intent.action in ('unknown','unknown_app') and self.cfg.get('brain_enabled',False):
+            self.start_brain(text);return
         if intent.action.startswith('ask_'):self.clarification_controls(intent);self.page('home')
         try:self.execute(intent)
         except Exception as e:self.reply(f'Не получилось: {e}',False)
@@ -1064,6 +1336,7 @@ class NoxApp:
                 self.clarification_controls(self.conversation.pending);self.page('home');self.execute(self.conversation.pending)
         elif action=='nox_settings':self.settings();self.reply('Открыл настройки Нокса.',False)
         elif action=='voice_settings':self.voice_settings();self.reply('Выбери голос.',False)
+        elif action=='brain_settings':self.settings();self.settings_tab('brain');self.reply('Настройки локального интеллекта.',False)
         elif action=='calculate':
             ans=f'{value:.10g}'
             self.reply('Получается '+ans.replace('.',',')+'.')
@@ -1085,7 +1358,7 @@ class NoxApp:
         elif action=='cancel':self.reply('Хорошо, отменил.')
         elif action=='update':self.check_update()
         elif action.startswith('ask_'):
-            prompt={'ask_app':'Что открыть?', 'ask_timer':'На сколько поставить таймер?', 'ask_file':'Как называется файл?', 'ask_web':'Что найти в интернете?', 'ask_youtube':'Что найти на Ютубе?', 'ask_scope':f'Где искать «{value}»: на компьютере, в интернете или на Ютубе?', 'ask_confirm_app':f'Ты имел в виду {APP_NAMES.get(value,value)}? Скажи да или нет.'}[action]
+            prompt={'ask_app':'Что открыть?', 'ask_timer':'На сколько поставить таймер?', 'ask_file':'Как называется файл?', 'ask_web':'Что найти в интернете?', 'ask_youtube':'Что найти на Ютубе?', 'ask_scope':f'Где искать «{value}»: на компьютере, в интернете или на Ютубе?', 'ask_confirm_app':f'Ты имел в виду {APP_NAMES.get(value,value)}? Скажи да или нет.', 'ask_confirm_brain':f'Понял так: «{value[1] if action=="ask_confirm_brain" else ""}». Выполнить?'}[action]
             self.reply(prompt)
             # Arm after speech ends, not while Nox is speaking.
             if self.mic_on:self.followup=True;self.root.after(200,self.arm_followup)
@@ -1150,7 +1423,9 @@ class NoxApp:
         timer_lines=self.timer_text().splitlines();shown=timer_lines[:2]
         if len(timer_lines)>2:shown.append(f'Ещё таймеров: {len(timer_lines)-2}')
         update_text(self.timer_label,'\n'.join(shown))
-        if self.listener.calibrating:
+        if self.brain_call:
+            update_text(self.status,'Думаю…');update_text(self.sub,'Локальный ИИ обрабатывает запрос')
+        elif self.listener.calibrating:
             update_text(self.status,'Обучение имени');update_text(self.sub,'Произнеси «Нокс» и сделай паузу')
         elif self.speaker.busy.is_set():
             update_text(self.status,'Отвечаю');update_text(self.sub,'Распознавание временно на паузе' if self.mic_on else 'Микрофон выключен')
@@ -1241,6 +1516,8 @@ class NoxApp:
     def install_update(self):
         offer=self.update_offer_data
         if self.updating or offer is None:return
+        if self.brain_pull_call:
+            self.update_status.configure(text='Дождись загрузки модели ИИ или отмени её.',fg=GOLD);return
         if self.voice_downloading:
             self.update_status.configure(text='Дождись завершения загрузки голоса.',fg=GOLD);return
         self.updating=True;self.update_check.configure(state='disabled');self.update_install.configure(state='disabled')
@@ -1264,8 +1541,7 @@ class NoxApp:
         def run():
             try:
                 import pystray
-                from PIL import Image,ImageDraw
-                im=Image.new('RGBA',(64,64),BG);d=ImageDraw.Draw(im);d.ellipse((8,8,56,56),outline=GOLD,width=4);d.ellipse((30,2,63,34),fill=BG);d.ellipse((46,9,54,17),fill='#ffe3a2')
+                im=nox_icon_image(64)
                 self.tray=pystray.Icon('Nox',im,'Nox',menu=pystray.Menu(pystray.MenuItem('Открыть',lambda *_:self.events.put(('show',None)),default=True),pystray.MenuItem('Вкл/выкл микрофон',lambda *_:self.events.put(('toggle_mic',None))),pystray.MenuItem('Выход',lambda *_:self.events.put(('exit',None)))))
                 def on_setup(icon):icon.visible=True;self.events.put(('tray_ready',None))
                 self.tray.run(setup=on_setup)
@@ -1277,6 +1553,8 @@ class NoxApp:
         else:self.root.iconify()
     def quit(self):
         self.closing=True
+        for call in (self.brain_call,self.brain_check_call,self.brain_pull_call):
+            if call:call.cancel()
         for job in self.root.tk.splitlist(self.root.tk.call('after','info')):
             try:self.root.after_cancel(job)
             except tk.TclError:pass
@@ -1313,6 +1591,31 @@ class NoxApp:
                     elif mode=='command':self.listener.disarm_command();self.handle(cmd,alternatives,guess)
                 elif k=='mic_error':self.log('Система','Микрофон: '+payload);self.disable_mic()
                 elif k=='mic_stopped':self.disable_mic()
+            elif k=='brain_checked':
+                call,models,error=v
+                if call is not self.brain_check_call:continue
+                self.brain_check_call=None;self.brain_check_button.configure(state='normal')
+                self.brain_reachable=error is None;self.brain_models=models if models is not None else set()
+                self.refresh_brain_status()
+            elif k=='brain_progress':
+                call,done,total,status=v
+                if call is not self.brain_pull_call:continue
+                expected=1_400_000_000 if self.cfg['brain_model']=='qwen3:1.7b' else 2_500_000_000
+                self.brain_progress['value']=min(99,100*done/max(expected,total,1))
+                self.brain_download_status.configure(text=f'Загружено {done//1_000_000} МБ' if done else 'Подготовка модели…',fg=MUTED)
+            elif k=='brain_pulled':
+                call,model,models,error=v
+                if call is not self.brain_pull_call:continue
+                self.brain_pull_call=None
+                if error:
+                    self.brain_download_status.configure(text='Загрузка остановлена.' if call.cancelled.is_set() else 'Не удалось скачать: '+error,fg=MUTED if call.cancelled.is_set() else RED)
+                else:
+                    self.brain_models=models;self.brain_reachable=True;self.brain_progress['value']=100
+                    self.cfg['brain_enabled']=True;self.brain_var.set(True);self.persist()
+                    self.brain_download_status.configure(text='Модель установлена. Нокс готов к диалогу.',fg=GREEN)
+                self.refresh_brain_status()
+            elif k=='brain_reply':
+                self.finish_brain(*v)
             elif k=='voice_progress':
                 done,total=v
                 self.voice_progress['value']=min(99,100*done/(total or 64_000_000))
@@ -1369,6 +1672,7 @@ def main():
         kernel.CloseHandle(mutex);return
     try:
         enable_native_dpi()
+        set_windows_app_identity()
         root=tk.Tk();NoxApp(root);root.mainloop()
     finally: kernel.CloseHandle(mutex)
 if __name__=='__main__':

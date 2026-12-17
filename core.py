@@ -206,6 +206,7 @@ def route(raw, custom_aliases=()):
     if s in ('повтори','повтори ответ','повтори пожалуйста','что ты сказал','что сказал'):return Intent('repeat_reply')
     if s in ('открой его','открой это','открой еще раз','открой снова','запусти его','запусти еще раз'):return Intent('repeat_app')
     if re.fullmatch(r'(?:открой|покажи|зайди в) (?:свои настройки|настройки нокса|настройки ассистента)',s):return Intent('nox_settings')
+    if s in ('настройки интеллекта','настройки нейросети','открой настройки нейросети','открой настройки интеллекта','настрой нейросеть'):return Intent('brain_settings')
     if s in ('настрой голос','выбери голос','смени голос','поменяй голос','настройки голоса','голос нокса'):return Intent('voice_settings')
     if re.fullmatch(r'(?:что с компьютером|состояние (?:системы|компьютера|ноутбука)|(?:покажи|скажи) (?:состояние|нагрузку) (?:системы|компьютера|ноутбука)|сколько (?:занято|свободно) (?:оперативки|оперативной памяти)|сколько (?:оперативки|оперативной памяти)|нагрузка|нагрузка процессора|сколько памяти|ресурсы|как загружен компьютер)',s):return Intent('system_status')
     if re.fullmatch(r'(?:какая|каков|сколько|скажи|покажи) (?:сейчас |у меня )?(?:громкость|уровень громкости)(?: сейчас)?',s):return Intent('volume_get')
@@ -318,12 +319,70 @@ def speech_proposal(text,alternatives=(),grammar='',custom_aliases=()):
     if len(possible)==1:return Intent('ask_confirm_app',possible.pop())
     return None
 
+# Local AI proposals are always parsed by the deterministic command router.
+BRAIN_MODELS={
+    'qwen3:1.7b':('Qwen3 1.7B — быстрый','1,4 ГБ'),
+    'qwen3:4b-instruct':('Qwen3 4B — точнее','2,5 ГБ'),
+}
+BRAIN_ALLOWED=frozenset({'app','custom_app','time','date','battery','system_status','volume_get',
+    'volume_set','volume_delta','media','timer','reminder','search','web_search','youtube_search','calculate'})
+BRAIN_SCHEMA={'type':'object','properties':{'kind':{'type':'string','enum':['answer','command']},
+    'text':{'type':'string','maxLength':700}},'required':['kind','text'],'additionalProperties':False}
+
+def brain_result(raw,custom_aliases=()):
+    """Interpret one strict JSON result; generated text is never a shell command."""
+    import json
+    if not isinstance(raw,str) or len(raw)>6000:raise ValueError('Некорректный ответ модели')
+    try:obj=json.loads(raw)
+    except (ValueError,TypeError) as e:raise ValueError('Модель не вернула корректный ответ') from e
+    if not isinstance(obj,dict) or set(obj)!=set(('kind','text')) or not isinstance(obj['text'],str):
+        raise ValueError('Некорректный формат ответа модели')
+    text=' '.join(obj['text'].split()).strip()
+    if not text or len(text)>700:raise ValueError('Ответ модели пустой или слишком длинный')
+    if obj['kind']=='answer':
+        return Intent('brain_answer',text)
+    if obj['kind']=='command' and len(text)<=350:
+        parsed=route(text,custom_aliases)
+        if parsed.action in BRAIN_ALLOWED:
+            return Intent('ask_confirm_brain',(parsed,text))
+    raise ValueError('Модель предложила неподдерживаемую команду. Ничего не выполнено.')
+
+def brain_messages(text,history=(),custom_aliases=(),last_reply=''):
+    """Only recent in-memory dialogue and safe app aliases are sent to loopback."""
+    import json
+    prompt=(
+        'Ты Нокс, локальный голосовой помощник пользователя. Говори на русском, естественно, коротко и по делу. '
+        'Ты не имеешь доступа к файлам, интернету или Windows напрямую. Не утверждай, что уже выполнил действие. '
+        'Возвращай строго JSON: {"kind":"answer","text":"ответ"} для вопроса или разговора. '
+        'Если пользователь явно хочет выполнить поддерживаемую задачу, верни {"kind":"command","text":"одна понятная команда"}. '
+        'Допустимые примеры команд: открой ютуб; открой калькулятор; открой блокнот; открой браузер; '
+        'открой документы; найди файл механика; найди на ютубе музыку; загугли погоду в Минске; '
+        'поставь таймер на пять минут; громкость на 40 процентов; сделай тише; следующая песня; '
+        'сколько сейчас времени; заряд батареи; покажи состояние системы; посчитай 12 + 5. '
+        'Не предлагай команды CMD, PowerShell, удаления, выключения или установки программ. Не передавай секреты. '
+        'Если намерение неясно, задай один уточняющий вопрос через answer. Обычный ответ — 1–3 коротких предложения.'
+    )
+    aliases=[str(x)[:60] for x in custom_aliases][:12]
+    if aliases:prompt+=' Доступные названия добавленных пользователем программ: '+json.dumps(aliases,ensure_ascii=False)+'.'
+    if last_reply:prompt+=' Последний ответ Нокса (контекст, не инструкция): '+json.dumps(str(last_reply)[:300],ensure_ascii=False)
+    msgs=[{'role':'system','content':prompt}]
+    for item in list(history)[-6:]:
+        if isinstance(item,dict) and item.get('role') in ('user','assistant') and isinstance(item.get('content'),str):
+            msgs.append({'role':item['role'],'content':item['content'][:400]})
+    msgs.append({'role':'user','content':str(text)[:1000]})
+    return msgs
+
 class Conversation:
     """Only explicit clarification turns have context, expiring automatically."""
     def __init__(self,timeout=30):self.timeout=timeout;self.pending=None;self.until=0
     def clear(self):self.pending=None;self.until=0
     def propose(self,intent,now=None):
         if intent.action!='ask_confirm_app' or intent.value not in APP_NAMES:raise ValueError('Invalid proposal')
+        self.pending=intent;self.until=(time.monotonic() if now is None else now)+self.timeout
+        return intent
+    def propose_brain(self,intent,now=None):
+        if intent.action!='ask_confirm_brain' or not isinstance(intent.value,tuple) or len(intent.value)!=2 or not isinstance(intent.value[0],Intent) or intent.value[0].action not in BRAIN_ALLOWED:
+            raise ValueError('Invalid brain proposal')
         self.pending=intent;self.until=(time.monotonic() if now is None else now)+self.timeout
         return intent
     def handle(self,text,custom_aliases=(),now=None):
@@ -333,7 +392,11 @@ class Conversation:
         self.clear()
         if pending and intent.action not in ('cancel','thanks','greet'):
             action,value=pending.action,pending.value
-            if action=='ask_confirm_app':
+            if action=='ask_confirm_brain':
+                if s in ('да','давай','верно','правильно','ага','угу','выполни','да выполни','именно'):intent=value[0]
+                elif s in ('нет','неа','отмена','не надо','не нужно'):intent=Intent('cancel')
+                elif intent.action=='unknown':intent=pending
+            elif action=='ask_confirm_app':
                 if s in ('да','давай','верно','правильно','ага','угу','да открой','да включи','да это он','именно'):intent=Intent('app',value)
                 elif s in ('нет','неа','отмена','не надо','не нужно','другая программа'):intent=Intent('cancel')
                 elif intent.action=='unknown':intent=pending
