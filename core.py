@@ -366,7 +366,7 @@ def brain_messages(text,history=(),custom_aliases=(),last_reply=''):
     if aliases:prompt+=' Доступные названия добавленных пользователем программ: '+json.dumps(aliases,ensure_ascii=False)+'.'
     if last_reply:prompt+=' Последний ответ Нокса (контекст, не инструкция): '+json.dumps(str(last_reply)[:300],ensure_ascii=False)
     msgs=[{'role':'system','content':prompt}]
-    for item in list(history)[-6:]:
+    for item in list(history)[-8:]:
         if isinstance(item,dict) and item.get('role') in ('user','assistant') and isinstance(item.get('content'),str):
             msgs.append({'role':item['role'],'content':item['content'][:400]})
     msgs.append({'role':'user','content':str(text)[:1000]})
@@ -419,8 +419,8 @@ class WakeGate:
     def __init__(self, timeout=12):
         self.timeout = timeout
         self.deadline = 0.0
-    def arm(self, now=None):
-        self.deadline=(time.monotonic() if now is None else now)+self.timeout
+    def arm(self, now=None, seconds=None):
+        self.deadline=(time.monotonic() if now is None else now)+(self.timeout if seconds is None else seconds)
     def cancel(self): self.deadline=0.0
     def active(self, now=None):
         return (time.monotonic() if now is None else now) < self.deadline
@@ -434,3 +434,41 @@ class WakeGate:
         if self.active(now) and rest:
             self.cancel(); return 'command',rest
         return 'ignored',''
+
+
+DIALOGUE_TIMEOUT = 40
+DIALOGUE_STOP = frozenset({
+    'хватит', 'хватит слушать', 'закончили', 'закончи разговор',
+    'закончим разговор', 'завершить разговор', 'заверши разговор',
+    'заверши диалог', 'стоп диалог', 'стоп разговор', 'конец диалога',
+    'закончим диалог', 'не слушай', 'перестань слушать',
+    'спасибо хватит', 'на этом все', 'закончили разговор', 'пока',
+})
+
+class VoiceDialogue:
+    """A bounded follow-up window, renewed only by an accepted user turn."""
+    def __init__(self, timeout=DIALOGUE_TIMEOUT):
+        self.timeout=timeout
+        self.stop()
+    def stop(self):
+        self.active=False;self.waiting=False;self.deadline=0
+        self.rearm=False;self.ready_at=0
+    def begin_turn(self):
+        self.active=True;self.waiting=True;self.deadline=0
+        self.rearm=False;self.ready_at=0
+    def answered(self):
+        if self.active and self.waiting:
+            self.rearm=True;self.ready_at=0
+    def arm(self, now, seconds=None):
+        self.active=True;self.waiting=False;self.rearm=False;self.ready_at=0
+        self.deadline=now+(self.timeout if seconds is None else seconds)
+    def advance(self, now, busy=False):
+        if not self.active:return None
+        if self.rearm:
+            if busy:self.ready_at=0
+            elif not self.ready_at:self.ready_at=now+.25
+            elif now>=self.ready_at:
+                self.arm(now);return 'arm'
+        elif not self.waiting and now>=self.deadline:
+            self.stop();return 'expired'
+        return None

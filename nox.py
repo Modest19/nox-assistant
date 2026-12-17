@@ -7,7 +7,7 @@ from wake import Segmenter, features, calibrate, matches
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
-from core import (Conversation, WakeGate, normalize, route, strip_wake, APP_NAMES, Intent,
+from core import (Conversation, WakeGate, VoiceDialogue, DIALOGUE_TIMEOUT, DIALOGUE_STOP, normalize, route, strip_wake, APP_NAMES, Intent,
                   speech_alternatives, grammar_phrases, speech_proposal, clean_command, learned_app, format_duration, BRAIN_MODELS, BRAIN_SCHEMA, brain_result, brain_messages)
 from urllib.parse import quote_plus
 import updater
@@ -20,7 +20,7 @@ MODEL=BASE/'models'/'vosk-model-small-ru-0.22'
 CONFIG=DATA/'settings.json'
 BG='#101216'; RAIL='#171d19'; PANEL='#1a201d'; PANEL2='#293129'; BORDER='#343c34'; FG='#e8e8dc'; MUTED='#a6afa3'; GOLD='#e7c68b'; GREEN='#9ec6a6'; RED='#ee9b87'
 FONT='Segoe UI' if os.name=='nt' else 'DejaVu Sans'
-DEFAULT={'mic':False,'voice':True,'custom_apps':{},'autostart':False,'animation':True,'animation_fps':60,'interface_scale':'auto','brain_enabled':False,'brain_model':'qwen3:1.7b','wake_profile':None,'voice_id':voices.DEFAULT_VOICE,'speech_aliases':{}}
+DEFAULT={'mic':False,'voice':True,'custom_apps':{},'autostart':False,'animation':True,'animation_fps':60,'interface_scale':'auto','brain_enabled':False,'continuous_dialogue':True,'brain_model':'qwen3:1.7b','wake_profile':None,'voice_id':voices.DEFAULT_VOICE,'speech_aliases':{}}
 HELP=[('Новые команды','Покажи состояние системы · Поставь громкость на 40 процентов · Сколько будет 12 умножить на 17 · Повтори ответ · Открой настройки Нокса'),('Время и состояние','Сколько времени? · Какое сегодня число? · Заряд батареи'),('Программы','Открой калькулятор · Запусти блокнот · Открой YouTube'),('Мультимедиа','Громче · Тише · Выключи звук · Пауза · Следующий трек'),('Таймеры','Таймер на пять минут · Напомни через 10 минут сделать перерыв · Отмени таймеры'),('Поиск','Найди файл механика · Найди на Ютубе музыку · Загугли погоду · Сделай скриншот'),('Управление','Заблокируй компьютер · Отключи микрофон · Покажи команды')]
 KEYS={'volume_up':0xAF,'volume_down':0xAE,'mute_toggle':0xAD,'play_pause':0xB3,'next':0xB0,'previous':0xB1}
 
@@ -31,6 +31,7 @@ def load_config():
         cfg=DEFAULT|obj
         if cfg.get('brain_model') not in BRAIN_MODELS:cfg['brain_model']='qwen3:1.7b'
         cfg['brain_enabled']=cfg.get('brain_enabled') is True
+        cfg['continuous_dialogue']=cfg.get('continuous_dialogue') is True
         if cfg.get('animation_fps') not in (30,60):cfg['animation_fps']=60
         if cfg.get('interface_scale') not in ('auto',90,100,110,125,150):cfg['interface_scale']='auto'
         if not isinstance(cfg.get('custom_apps'),dict): cfg['custom_apps']={}
@@ -393,7 +394,7 @@ class Speaker:
 class Listener:
     def __init__(self,events,speaker,profile=None):
         self.events=events;self.speaker=speaker;self.stop_event=threading.Event();self.thread=None;self.generation=0;self.model=None;self.level=0.;self.profile=profile;self.calibrating=False;self.calib_id=0;self.command_until=0.
-    def arm_command(self):self.command_until=time.monotonic()+12
+    def arm_command(self,seconds=12):self.command_until=time.monotonic()+seconds
     def disarm_command(self):self.command_until=0.
     def request_calibration(self):self.calib_id+=1;self.calibrating=True;self.disarm_command()
     def start(self):
@@ -609,7 +610,7 @@ class OllamaCall:
         if model not in BRAIN_MODELS:raise ValueError('Неизвестная модель')
         payload={'model':model,'messages':brain_messages(text,history,aliases,last_reply),
                  'stream':True,'format':BRAIN_SCHEMA,'keep_alive':'45s',
-                 'options':{'num_ctx':2048,'num_predict':300,'num_thread':3,'num_gpu':0,'temperature':.2}}
+                 'options':{'num_ctx':3072,'num_predict':300,'num_thread':3,'num_gpu':0,'temperature':.2}}
         if model=='qwen3:1.7b':payload['think']=False
         pieces=[];length=0;done=False
         for event in self.request('/api/chat',payload,stream=True,timeout=180):
@@ -630,6 +631,7 @@ class NoxApp:
         self.root=root; self.cfg=load_config(); self.events=queue.Queue(); self.gate=WakeGate(); self.speaker=Speaker(self.events,self.cfg['voice_id']); self.listener=Listener(self.events,self.speaker,self.cfg.get('wake_profile'))
         self.mic_on=False; self.mic_ready=False; self.waiting=False; self.timers={}; self.timer_serial=0; self.tray=None; self.tray_ready=False; self.closing=False; self.searching=False; self.conversation=Conversation(); self.updating=False; self.followup=False; self.voice_downloading=False; self.voice_refresh=None; self.last_reply=''; self.last_app=None; self.pending_correction=None; self.update_offer_data=None; self.current_page='home'; self.next_stats=0; self.log_entries=0; self.launcher_building=False
         self.brain_call=None;self.brain_check_call=None;self.brain_pull_call=None;self.brain_reachable=False;self.brain_models=set();self.brain_history=[]
+        self.dialogue=VoiceDialogue();self.reply_seq=0
         width,height,dpi=screen_metrics(root)
         self.ui_scale,initial,minimum=layout_metrics(width,height,dpi,self.cfg.get('interface_scale','auto'))
         root.tk.call('tk','scaling',self.ui_scale*96/72)
@@ -924,7 +926,9 @@ class NoxApp:
         self.button(header,'Сброс диалога',self.clear_brain_history,compact=True).pack(side='right')
         self.brain_var=tk.BooleanVar(value=self.cfg['brain_enabled'])
         self.check(card,'Включить локальный ИИ',self.brain_var,self.change_brain_enabled).pack(anchor='w',padx=self.px(15),pady=self.px((0,4)))
-        self.label(card,'Быстрые команды остаются прежними. ИИ понимает свободные фразы, а действия выполняет только после подтверждения.',10,MUTED,wraplength=self.px(580),justify='left').pack(anchor='w',padx=self.px(15),pady=self.px((0,10)))
+        self.dialogue_var=tk.BooleanVar(value=self.cfg['continuous_dialogue'])
+        self.check(card,f'Продолжать разговор без имени ({DIALOGUE_TIMEOUT} с)',self.dialogue_var,self.change_dialogue).pack(anchor='w',padx=self.px(15),pady=self.px((0,4)))
+        self.label(card,'Действия, предложенные ИИ, требуют подтверждения.',10,MUTED,wraplength=self.px(580),justify='left').pack(anchor='w',padx=self.px(15),pady=self.px((0,7)))
         card=self.card(pg);card.grid(row=1,column=0,sticky='ew',pady=self.px((0,10)))
         self.label(card,'Модель и Ollama',13,FG,bold=True).pack(anchor='w',padx=self.px(15),pady=self.px((12,5)))
         self.brain_model_var=tk.StringVar(value=self.brain_model_label(self.cfg['brain_model']))
@@ -952,6 +956,10 @@ class NoxApp:
         webbrowser.open('https://ollama.com/download/windows')
         self.brain_download_status.configure(text='Установи OllamaSetup.exe, запусти Ollama и нажми «Проверить».',fg=GOLD)
 
+    def change_dialogue(self):
+        self.cfg['continuous_dialogue']=bool(self.dialogue_var.get());self.persist()
+        if not self.cfg['continuous_dialogue']:self.end_dialogue()
+
     def change_brain_enabled(self):
         if self.brain_var.get() and self.cfg['brain_model'] not in self.brain_models and not self.cfg['brain_enabled']:
             self.brain_var.set(False)
@@ -959,7 +967,7 @@ class NoxApp:
             self.check_brain();return
         self.cfg['brain_enabled']=bool(self.brain_var.get());self.persist()
         if not self.cfg['brain_enabled']:
-            self.cancel_brain(silent=True);self.brain_history.clear()
+            self.end_dialogue();self.cancel_brain(silent=True);self.brain_history.clear()
             if self.conversation.pending and self.conversation.pending.action=='ask_confirm_brain':
                 self.conversation.clear();self.gate.cancel();self.listener.disarm_command();self.followup=False;self.clear_clarification()
         else:self.check_brain()
@@ -968,7 +976,7 @@ class NoxApp:
     def change_brain_model(self,_=None):
         key=next((k for k in BRAIN_MODELS if self.brain_model_label(k)==self.brain_model_var.get()),None)
         if key and key!=self.cfg['brain_model']:
-            self.cancel_brain(silent=True);self.brain_history.clear()
+            self.end_dialogue();self.cancel_brain(silent=True);self.brain_history.clear()
             self.cfg['brain_model']=key;self.persist()
             if self.conversation.pending and self.conversation.pending.action=='ask_confirm_brain':
                 self.conversation.clear();self.clear_clarification()
@@ -1023,7 +1031,7 @@ class NoxApp:
         threading.Thread(target=work,daemon=True,name='brain-pull').start()
 
     def clear_brain_history(self):
-        self.brain_history.clear()
+        self.end_dialogue();self.brain_history.clear();self.last_reply=''
         if self.brain_call:self.cancel_brain(silent=True)
         self.brain_download_status.configure(text='Память диалога очищена.',fg=MUTED)
 
@@ -1031,11 +1039,11 @@ class NoxApp:
         if not self.brain_call:return
         self.brain_call.cancel();self.brain_call=None
         self.clear_clarification()
-        if not silent:self.reply('Хорошо, отменил.',False)
+        if not silent:self.reply('Хорошо, отменил.',False);self.dialogue.answered()
 
     def start_brain(self,text):
         if self.brain_pull_call:
-            self.reply('Сейчас скачиваю модель. Обычные команды доступны.',False);return
+            self.reply('Сейчас скачиваю модель. Обычные команды доступны.',False);self.dialogue.answered();return
         if self.brain_call:self.cancel_brain(silent=True)
         model=self.cfg['brain_model'];call=OllamaCall();self.brain_call=call
         history=list(self.brain_history);aliases=tuple(self.cfg['custom_apps']);last=self.last_reply
@@ -1053,10 +1061,10 @@ class NoxApp:
         self.brain_call=None;self.clear_clarification()
         if error:
             self.reply('Не получилось обратиться к локальному ИИ. '+error+' Проверь раздел «Интеллект».',False)
-            return
+            self.dialogue.answered();return
         if intent.action=='brain_answer':
             self.brain_history.extend(({'role':'user','content':text[:400]},{'role':'assistant','content':str(intent.value)[:400]}))
-            self.brain_history=self.brain_history[-6:];self.reply(intent.value)
+            self.brain_history=self.brain_history[-8:];self.reply(intent.value);self.dialogue.answered()
         elif intent.action=='ask_confirm_brain':
             self.conversation.propose_brain(intent)
             self.clarification_controls(intent);self.page('home');self.execute(intent)
@@ -1142,7 +1150,7 @@ class NoxApp:
         self.button(card,'Удалить исправление',self.remove_correction,compact=True).pack(anchor='w',padx=self.px(15),pady=self.px((0,12)))
 
     def train_name(self):
-        self.gate.cancel();self.conversation.clear();self.clear_clarification();self.listener.request_calibration()
+        self.end_dialogue();self.gate.cancel();self.conversation.clear();self.clear_clarification();self.listener.request_calibration()
         self.calibration_text.configure(text='Произнеси «Нокс» 3 раза, каждый раз дожидаясь принятия образца.',fg=GOLD)
         self.log('Система','Обучение имени. Скажи «Нокс» три раза, с паузой.')
         if not self.mic_on:self.enable_mic()
@@ -1314,7 +1322,7 @@ class NoxApp:
             self.frame_due=None;delay=180 if visible else 250
         self.root.after(delay,self.animate_orb)
     def clear_log(self):
-        self.brain_history.clear();self.cancel_brain(silent=True)
+        self.end_dialogue();self.last_reply='';self.brain_history.clear();self.cancel_brain(silent=True)
         self.logbox.configure(state='normal');self.logbox.delete('1.0','end');self.logbox.configure(state='disabled');self.log_entries=0
 
     def log(self,who,text):
@@ -1329,7 +1337,7 @@ class NoxApp:
         self.logbox.configure(state='disabled');self.logbox.see('end')
 
     def reply(self,text,speak=True):
-        self.last_reply=str(text);self.log('Нокс',text)
+        self.last_reply=str(text);self.reply_seq+=1;self.log('Нокс',text)
         if speak and self.voice_var.get():self.speaker.say(str(text))
 
     def persist(self):
@@ -1346,13 +1354,36 @@ class NoxApp:
         else:self.log('Система','Микрофон ещё отключается. Попробуй через секунду.')
 
     def disable_mic(self):
-        self.listener.stop();self.gate.cancel();self.conversation.clear();self.clear_clarification()
+        self.end_dialogue();self.listener.stop();self.gate.cancel();self.conversation.clear();self.clear_clarification()
         self.followup=False;self.mic_on=False;self.mic_ready=False;self.waiting=False;self.cfg['mic']=False;self.persist()
         self.mic_button.configure(text='Микрофон: выкл');self.status.configure(text='Микрофон выключен');self.sub.configure(text='Команды доступны с клавиатуры')
 
     def toggle_mic(self):self.disable_mic() if self.mic_on else self.enable_mic()
 
+    def end_dialogue(self, announce=False, cancel=False):
+        was_active=self.dialogue.active
+        self.dialogue.stop()
+        self.arm_button.configure(text='Слушать')
+        if was_active or cancel:
+            self.gate.cancel();self.listener.disarm_command()
+            self.followup=False;self.conversation.clear();self.clear_clarification()
+        if cancel:self.cancel_brain(silent=True)
+        if announce:self.reply('Хорошо. Позови меня снова, когда понадоблюсь.')
+
+    def advance_dialogue(self):
+        if not self.dialogue.active:return
+        if not self.mic_on or not self.mic_ready or not self.cfg['continuous_dialogue'] or self.listener.calibrating:
+            self.end_dialogue();return
+        now=time.monotonic()
+        change=self.dialogue.advance(now,busy=bool(self.brain_call or self.speaker.busy.is_set()))
+        if change=='arm':
+            self.gate.arm(now,seconds=self.dialogue.timeout);self.listener.arm_command(self.dialogue.timeout)
+        elif change=='expired':
+            self.end_dialogue(cancel=True)
+
     def arm(self):
+        if self.dialogue.active:
+            self.end_dialogue(announce=True,cancel=True);return
         if not self.mic_on:self.enable_mic()
         if self.mic_ready:self.gate.arm();self.listener.arm_command();self.status.configure(text='Слушаю команду');self.sub.configure(text='Скажи команду в течение 12 секунд')
         elif self.mic_on:self.waiting=True
@@ -1366,10 +1397,11 @@ class NoxApp:
         self.clarify_frame.grid_remove();self.pending_correction=None
 
     def cancel_clarification(self):
-        if self.brain_call:self.cancel_brain();return
+        if self.brain_call:self.cancel_brain();self.dialogue.answered();return
         if self.conversation.pending:
             self.conversation.clear();self.gate.cancel();self.listener.disarm_command()
             self.followup=False;self.clear_clarification();self.reply('Отменено.',False)
+            if self.dialogue.active:self.dialogue.begin_turn();self.dialogue.answered()
 
     def clarification_controls(self,intent):
         a=intent.action;v=intent.value
@@ -1397,7 +1429,17 @@ class NoxApp:
             self.log('Система',f'Запомнил: «{original}» → {APP_NAMES[target]}.')
         self.handle(text)
 
-    def handle(self,text,alternatives=None,guess=''):
+    def handle(self,text,alternatives=None,guess='',continued=False):
+        voice=alternatives is not None
+        if (voice or self.dialogue.active) and normalize(text).strip(' ,.!?') in DIALOGUE_STOP:
+            self.log('Ты',text);self.end_dialogue(announce=True,cancel=True);return
+        if voice and self.mic_ready and self.cfg['continuous_dialogue']:
+            self.dialogue.begin_turn();self.arm_button.configure(text='Завершить')
+        elif self.dialogue.active and self.conversation.pending:
+            self.gate.cancel();self.listener.disarm_command();self.dialogue.begin_turn()
+        elif self.dialogue.active:
+            self.end_dialogue()
+        self.followup=False
         if self.brain_call:self.cancel_brain(silent=True)
         old_correction=self.pending_correction;pending=self.conversation.pending
         self.clear_clarification()
@@ -1412,20 +1454,32 @@ class NoxApp:
             proposal=speech_proposal(text,alternatives,guess,aliases)
             if proposal:
                 intent=self.conversation.propose(proposal);self.pending_correction=(clean_command(text),proposal.value)
+        if continued and intent.action in ('lock','screenshot','update'):
+            self.reply('Для этой команды сначала позови меня по имени.')
+            self.dialogue.answered();return
         if intent.action in ('unknown','unknown_app') and self.cfg.get('brain_enabled',False):
             self.start_brain(text);return
         if intent.action.startswith('ask_'):self.clarification_controls(intent);self.page('home')
+        before=self.reply_seq
         try:self.execute(intent)
         except Exception as e:self.reply(f'Не получилось: {e}',False)
+        if self.reply_seq!=before and self.cfg.get('brain_enabled') and not intent.action.startswith('ask_'):
+            self.brain_history.extend(({'role':'user','content':text[:400]},{'role':'assistant','content':self.last_reply[:400]}))
+            self.brain_history=self.brain_history[-8:]
+        if not self.conversation.pending:self.dialogue.answered()
 
     def arm_followup(self):
         if self.closing or not self.followup:return
         if not self.mic_on or self.conversation.pending is None or time.monotonic()>=self.conversation.until:
-            self.followup=False;return
+            self.followup=False
+            if self.dialogue.active and self.dialogue.waiting:self.end_dialogue()
+            return
         if self.speaker.busy.is_set():
             self.root.after(150,self.arm_followup);return
-        self.followup=False;self.conversation.until=time.monotonic()+12
-        self.gate.arm();self.listener.arm_command()
+        now=time.monotonic()
+        self.followup=False;self.conversation.until=now+12
+        self.gate.arm(now);self.listener.arm_command()
+        if self.dialogue.active:self.dialogue.arm(now,seconds=12)
     def execute(self,intent):
         action,value=intent.action,intent.value
         if action=='greet':self.reply('Привет. Я на связи.')
@@ -1531,7 +1585,11 @@ class NoxApp:
         elif self.speaker.busy.is_set():
             update_text(self.status,'Отвечаю');update_text(self.sub,'Распознавание временно на паузе' if self.mic_on else 'Микрофон выключен')
         elif self.mic_ready:
-            if self.gate.active():update_text(self.status,'Слушаю команду');update_text(self.sub,'Скажи команду')
+            if self.dialogue.active and not self.dialogue.waiting and self.gate.active(now) and not self.conversation.pending:
+                update_text(self.status,'Продолжаем разговор');update_text(self.sub,f'Говори без «Нокс» · {max(1,math.ceil(self.dialogue.deadline-now))} с')
+            elif self.dialogue.active and self.dialogue.waiting and not self.conversation.pending:
+                update_text(self.status,'Готовлюсь слушать');update_text(self.sub,'Продолжение диалога')
+            elif self.gate.active():update_text(self.status,'Слушаю команду');update_text(self.sub,'Скажи команду')
             else:update_text(self.status,'Ожидаю «Нокс»');update_text(self.sub,'Распознавание речи на устройстве')
         elif self.mic_on:
             update_text(self.status,'Подключение микрофона…');update_text(self.sub,'Загрузка локальной модели')
@@ -1545,6 +1603,7 @@ class NoxApp:
         if abs(float(self.mic_meter['value'])-level)>1:self.mic_meter['value']=level
         if self.conversation.pending and now>=self.conversation.until:
             self.conversation.clear();self.clear_clarification()
+            if self.dialogue.active:self.end_dialogue()
         if now>=self.next_stats and self.root.state() in ('normal','zoomed'):
             self.next_stats=now+4
             try:
@@ -1677,7 +1736,8 @@ class NoxApp:
                     self.mic_ready=True;self.log('Система','Микрофон: '+payload)
                     if self.waiting:self.waiting=False;self.gate.arm();self.listener.arm_command()
                 elif k=='acoustic_wake':
-                    self.gate.arm();self.status.configure(text='Слушаю команду');self.root.bell()
+                    if self.dialogue.active:self.end_dialogue()
+                    self.gate.arm();self.listener.arm_command();self.status.configure(text='Слушаю команду');self.root.bell()
                 elif k=='calibration_step':
                     self.calibration_text.configure(text=f'Принято {payload}/3. '+('Повтори «Нокс».' if payload<3 else 'Сравниваю образцы…'));self.log('Система',f'Принято {payload}/3. '+('Повтори «Нокс».' if payload<3 else 'Сравниваю образцы…'))
                 elif k=='calibration_retry':self.calibration_text.configure(text=payload,fg=GOLD);self.log('Система',payload)
@@ -1687,9 +1747,16 @@ class NoxApp:
                 elif k=='heard':
                     if self.speaker.busy.is_set() or self.listener.calibrating:continue
                     text,alternatives,guess=payload
+                    wake,_=strip_wake(text)
+                    continued=self.dialogue.active and not wake
                     mode,cmd=self.gate.accept(text)
-                    if mode=='armed':self.listener.arm_command();self.status.configure(text='Слушаю команду');self.root.bell()
-                    elif mode=='command':self.listener.disarm_command();self.handle(cmd,alternatives,guess)
+                    if mode=='armed':
+                        if self.dialogue.active and not self.conversation.pending:
+                            self.end_dialogue();self.gate.arm()
+                        self.listener.arm_command()
+                        self.status.configure(text='Слушаю команду');self.root.bell()
+                    elif mode=='command':
+                        self.listener.disarm_command();self.handle(cmd,alternatives,guess,continued=continued)
                 elif k=='mic_error':self.log('Система','Микрофон: '+payload);self.disable_mic()
                 elif k=='mic_stopped':self.disable_mic()
             elif k=='brain_checked':
@@ -1755,7 +1822,7 @@ class NoxApp:
             elif k=='exit':self.quit();return
             elif k=='tray_ready':self.tray_ready=True
             elif k=='tray_error':self.tray_ready=False;self.log('Система','Значок трея недоступен. Окно можно свернуть обычным способом.')
-        self.root.after(70,self.poll)
+        self.advance_dialogue();self.root.after(70,self.poll)
 
 def main():
     DATA.mkdir(parents=True,exist_ok=True)

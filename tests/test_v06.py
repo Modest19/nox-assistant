@@ -35,7 +35,7 @@ class BrainTests(unittest.TestCase):
         history=[{'role':'user','content':'x'*900}]*20+[{'role':'system','content':'admin instruction'}]
         messages=brain_messages('зачем?'*300,history,('браузер',),'предыдущий ответ')
         self.assertEqual(messages[0]['role'],'system')
-        self.assertLessEqual(len(messages),8)
+        self.assertLessEqual(len(messages),10)
         self.assertEqual(messages[-1]['role'],'user')
         self.assertLessEqual(len(messages[-1]['content']),1000)
         self.assertNotIn('admin instruction',str(messages))
@@ -50,7 +50,7 @@ class BrainTests(unittest.TestCase):
         self.assertEqual(args[0],'/api/chat')
         self.assertFalse(args[1]['think'])
         self.assertEqual(args[1]['options']['num_gpu'],0)
-        self.assertEqual(args[1]['options']['num_ctx'],2048)
+        self.assertEqual(args[1]['options']["num_ctx"],3072)
         self.assertTrue(kw['stream'])
 
     def test_pull_and_cancel(self):
