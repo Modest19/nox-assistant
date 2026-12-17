@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import re
 from difflib import SequenceMatcher
 import time
+import ast, operator, math
 
 @dataclass(frozen=True)
 class Intent:
@@ -141,6 +142,59 @@ def resolve_app(target, custom_aliases):
     if target in custom_aliases:return Intent('custom_app',target)
     return Intent('unknown_app',target)
 
+def parse_percentage(text):
+    s=normalize(text).strip().rstrip('%').strip()
+    s=re.sub(r'\s+процент\w*$','',s).strip()
+    if re.fullmatch(r'\d{1,3}',s):n=int(s)
+    elif s and all(w in NUMBERS and isinstance(NUMBERS[w],int) for w in s.split()):
+        n=sum(NUMBERS[w] for w in s.split())
+    else:return None
+    return n if 0<=n<=100 else None
+
+def calculate(text):
+    """Bounded arithmetic only. No names, calls, eval, or arbitrary Python execution."""
+    s=normalize(text)
+    replacements=((r'умножить на|умноженное на|умножь на','*'),
+                  (r'разделить на|деленное на|поделить на|делить на','/'),
+                  (r'плюс','+'),(r'минус','-'),(r'в квадрате','**2'),
+                  (r'в кубе','**3'),(r'в степени','**'),(r'открыть скобку','('),(r'закрыть скобку',')'))
+    for pattern,value in replacements:s=re.sub(pattern,value,s)
+    # Convert runs of small Russian number words, including 21 etc.
+    words='|'.join(sorted((w for w,n in NUMBERS.items() if isinstance(n,int)),key=len,reverse=True))
+    s=re.sub(rf'(?<!\w)(?:{words})(?:\s+(?:{words}))*\b',lambda m:str(sum(NUMBERS[w] for w in m[0].split())),s)
+    s=s.replace('×','*').replace('÷','/').replace('^','**').replace(',','.')
+    if len(s)>100 or not re.fullmatch(r'[0-9.()+*/\-\s]+',s):return None
+    ops={ast.Add:operator.add,ast.Sub:operator.sub,ast.Mult:operator.mul,ast.Div:operator.truediv,ast.Pow:operator.pow}
+    def visit(node):
+        if isinstance(node,ast.Constant) and type(node.value) in (int,float):v=node.value
+        elif isinstance(node,ast.UnaryOp) and isinstance(node.op,(ast.USub,ast.UAdd)):
+            v=visit(node.operand)*(-1 if isinstance(node.op,ast.USub) else 1)
+        elif isinstance(node,ast.BinOp) and type(node.op) in ops:
+            a,b=visit(node.left),visit(node.right)
+            if isinstance(node.op,ast.Pow) and (abs(b)>12 or abs(a)>1e8):raise ValueError()
+            v=ops[type(node.op)](a,b)
+        else:raise ValueError()
+        if type(v) not in (int,float) or not math.isfinite(v) or abs(v)>1e15:raise ValueError()
+        return v
+    try:
+        tree=ast.parse(s.strip(),mode='eval')
+        if sum(1 for _ in ast.walk(tree))>40:return None
+        return visit(tree.body)
+    except (ValueError,SyntaxError,ZeroDivisionError,OverflowError,TypeError):return None
+
+def format_duration(seconds):
+    parts=[]
+    for n,words in ((seconds//3600,('час','часа','часов')),((seconds%3600)//60,('минуту','минуты','минут')),(seconds%60,('секунду','секунды','секунд'))):
+        if n:parts.append(f'{n} {words[2] if 11<=n%100<=14 else words[0] if n%10==1 else words[1] if 2<=n%10<=4 else words[2]}')
+    return ' '.join(parts) or '0 секунд'
+
+def learned_app(text,aliases,custom_aliases=()):
+    # Corrections apply only to unknown spoken app requests and known safe built-in apps.
+    original=route(text,custom_aliases)
+    if original.action!='unknown_app':return None
+    v=aliases.get(clean_command(text))
+    return Intent('app',v) if isinstance(v,str) and v in APP_NAMES else None
+
 def route(raw, custom_aliases=()):
     s=clean_command(raw)
     s=re.sub(r'^(?:скажи|подскажи) (?:мне )?(?=сколько |какой |какая |какое |который )','',s)
@@ -148,9 +202,32 @@ def route(raw, custom_aliases=()):
     # Negation must not become an affirmative command.
     if re.match(r'^(?:не|отмена|передумал|не надо)\b',s):
         return Intent('cancel')
+    # Explicit, deterministic local tasks and bounded conversational context.
+    if s in ('повтори','повтори ответ','повтори пожалуйста','что ты сказал','что сказал'):return Intent('repeat_reply')
+    if s in ('открой его','открой это','открой еще раз','открой снова','запусти его','запусти еще раз'):return Intent('repeat_app')
+    if re.fullmatch(r'(?:открой|покажи|зайди в) (?:свои настройки|настройки нокса|настройки ассистента)',s):return Intent('nox_settings')
+    if s in ('настрой голос','выбери голос','смени голос','поменяй голос','настройки голоса','голос нокса'):return Intent('voice_settings')
+    if re.fullmatch(r'(?:что с компьютером|состояние (?:системы|компьютера|ноутбука)|(?:покажи|скажи) (?:состояние|нагрузку) (?:системы|компьютера|ноутбука)|сколько (?:занято|свободно) (?:оперативки|оперативной памяти)|сколько (?:оперативки|оперативной памяти)|нагрузка|нагрузка процессора|сколько памяти|ресурсы|как загружен компьютер)',s):return Intent('system_status')
+    if re.fullmatch(r'(?:какая|каков|сколько|скажи|покажи) (?:сейчас |у меня )?(?:громкость|уровень громкости)(?: сейчас)?',s):return Intent('volume_get')
+    q=re.fullmatch(r'(увеличь|уменьши) (?:мне )?(?:громкость|звук) на (.+)',s)
+    if q:
+        value=parse_percentage(q[2])
+        if value is not None:return Intent('volume_delta',value if q[1]=='увеличь' else -value)
+    q=re.fullmatch(r'(?:(?:установи|поставь|сделай|измени|поменяй) (?:мне )?(?:громкость|звук) (?:на |до )?|(?:увеличь|уменьши) (?:мне )?(?:громкость|звук) до )(.+)',s)
+    if q:
+        value=parse_percentage(q[1])
+        if value is not None:return Intent('volume_set',value)
+    q=re.fullmatch(r'(?:громкость|звук) (?:на |до )?(.+)',s)
+    if q:
+        value=parse_percentage(q[1])
+        if value is not None:return Intent('volume_set',value)
+    q=re.fullmatch(r'(?:посчитай|вычисли|сколько будет|сколько получится|реши пример) (.+)',s)
+    if q:
+        result=calculate(q[1])
+        return Intent('calculate',result) if result is not None else Intent('bad_calculation')
     if s in ('спасибо','благодарю','спасибочки','спасибо тебе','отлично','круто'):
         return Intent('thanks')
-    if s in ('как дела','как ты','как ты там','ты тут','ты на связи','слышишь меня','ты меня слышишь'):
+    if s in ('как дела','как ты','как ты там','тут','на связи','слышишь меня','ты меня слышишь','вы на связи','работаешь','ты живой'):
         return Intent('status')
     if re.fullmatch(r'(?:кто ты|как тебя зовут|что ты такое)',s):return Intent('identity')
     if re.fullmatch(r'(?:проверь|проверить|есть ли|покажи) (?:новые )?обновления|обновления|обновись',s):return Intent('update')
@@ -179,7 +256,7 @@ def route(raw, custom_aliases=()):
     if re.fullmatch(r'(?:сделай|сделать|сними|сфотографируй|заскринь) (?:мне )?(?:скрин(?:шот)?(?: экрана)?|снимок экрана|экран)',s):return Intent('screenshot')
     if re.fullmatch(r'(?:сделай |сделать |прибавь |добавь |увеличь |подними )?(?:звук |громкость )?(?:немного |чуть |чуток )?громче(?: звук| музыку)?|(?:прибавь|добавь|увеличь|подними) (?:немного |чуть )?(?:звук|громкость)',s):return Intent('media','volume_up')
     if re.fullmatch(r'(?:сделай |сделать |убавь |уменьши |понизь )?(?:звук |громкость )?(?:немного |чуть |чуток )?тише(?: звук| музыку)?|(?:убавь|уменьши|понизь) (?:немного |чуть )?(?:звук|громкость)',s):return Intent('media','volume_down')
-    if re.fullmatch(r'(?:поставь|поставить|останови) (?:музыку|видео|трек)(?: на паузу)?|пауза(?: музыки| видео)?',s):return Intent('media','play_pause')
+    if re.fullmatch(r'(?:поставь|поставить|останови) (?:музыку|видео|трек)(?: на паузу)?|пауза(?: музыки| видео)?|(?:приостанови|продолжи|возобнови) (?:музыку|видео|трек|воспроизведение)',s):return Intent('media','play_pause')
     if re.fullmatch(r'(?:переключи|включи|поставь) (?:следующую песню|следующий трек|следующую композицию)',s):return Intent('media','next')
     # Preserve the existing well-defined commands, including confirmation for lock.
     old=_legacy_route(s,custom_aliases)

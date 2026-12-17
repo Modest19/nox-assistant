@@ -8,3 +8,5 @@ __pycache__/
 *.nox-tmp
 settings.json
 error.log
+Nox.exe
+.nox-launcher-*/

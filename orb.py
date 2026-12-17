@@ -10,7 +10,7 @@ def frame_index(seconds):return int(max(0,seconds)*FPS)%FRAMES
 
 class DigitalOrb:
     def __init__(self,canvas):
-        self.canvas=canvas;self.photos=[];self.size=0;self.last_frame=None;self.last_static=None
+        self.canvas=canvas;self.photos={};self.size=0;self.last_frame=None;self.last_static=None
         self.atlas=Image.open(BASE/'assets'/'orb-atlas.png').convert('RGB')
         self.bitmap=canvas.create_image(0,0,anchor='center')
         self.rings=[canvas.create_oval(0,0,0,0,outline=c,width=1) for c in ('#252620','#2a2a27','#1f2225')]
@@ -18,19 +18,21 @@ class DigitalOrb:
         self.arc2=canvas.create_arc(0,0,0,0,start=180,extent=25,outline='#c49a52',style='arc',width=2)
         self.wave=canvas.create_line(0,0,0,0,fill='#d8b878',width=1,smooth=True)
     def prepare(self,size):
-        if self.size==size and self.photos:return
-        self.photos=[];self.size=size
-        for i in range(FRAMES):
+        if self.size==size:return
+        self.photos.clear();self.size=size
+        self.last_frame=None;self.last_static=None
+    def photo_for(self,i):
+        if i not in self.photos:
             x=(i%10)*CELL;y=(i//10)*CELL
             f=self.atlas.crop((x,y,x+CELL,y+CELL))
-            if size!=CELL:f=f.resize((size,size),Image.Resampling.BILINEAR)
-            self.photos.append(ImageTk.PhotoImage(f))
-        self.last_frame=None;self.last_static=None
+            if self.size!=CELL:f=f.resize((self.size,self.size),Image.Resampling.BILINEAR)
+            self.photos[i]=ImageTk.PhotoImage(f)
+        return self.photos[i]
     def draw(self,state='idle',now=0.,level=0.,animate=True):
         c=self.canvas;w,h=c.winfo_width(),c.winfo_height()
         if min(w,h)<90:return
         # Quantize resize dimensions so dragging doesn't regenerate all frames every pixel.
-        target=min(CELL,max(96,(min(w,h)//16)*16-16))
+        target=min(CELL,max(96,(min(w,h)//32)*32-16))
         self.prepare(target)
         if not animate:
             static=(state,w,h)
@@ -39,7 +41,7 @@ class DigitalOrb:
         else:self.last_static=None
         idx=frame_index(now)
         if idx!=self.last_frame:
-            c.itemconfigure(self.bitmap,image=self.photos[idx]);self.last_frame=idx
+            c.itemconfigure(self.bitmap,image=self.photo_for(idx));self.last_frame=idx
         cx,cy=w/2,h/2;r=target*.465
         c.coords(self.bitmap,cx,cy)
         for item,ratio in zip(self.rings,(1.02,.985,.91)):

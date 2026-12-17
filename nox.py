@@ -1,4 +1,4 @@
-"""Nox 0.4.1 — offline Windows desktop assistant."""
+"""Nox 0.5 — offline Windows desktop assistant."""
 from __future__ import annotations
 import ctypes, datetime as dt, json, os, queue, subprocess, sys, threading, time, traceback, webbrowser, math
 from array import array
@@ -7,8 +7,8 @@ from wake import Segmenter, features, calibrate, matches
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
-from core import (Conversation, WakeGate, normalize, route, strip_wake, APP_NAMES,
-                  speech_alternatives, grammar_phrases, speech_proposal)
+from core import (Conversation, WakeGate, normalize, route, strip_wake, APP_NAMES, Intent,
+                  speech_alternatives, grammar_phrases, speech_proposal, clean_command, learned_app, format_duration)
 from urllib.parse import quote_plus
 import updater
 import setup_voice as voices
@@ -18,9 +18,10 @@ BASE=Path(__file__).resolve().parent
 DATA=Path(os.environ.get('LOCALAPPDATA',str(Path.home()))) / 'Nox'
 MODEL=BASE/'models'/'vosk-model-small-ru-0.22'
 CONFIG=DATA/'settings.json'
-BG='#101216'; PANEL='#15181d'; PANEL2='#20242b'; FG='#e9e9e7'; MUTED='#a1a1a2'; GOLD='#e0b66b'; GREEN='#8cceaa'; RED='#ee8d86'
-DEFAULT={'mic':False,'voice':True,'custom_apps':{},'autostart':False,'animation':True,'wake_profile':None,'voice_id':voices.DEFAULT_VOICE}
-HELP=[('Время и состояние','Сколько времени? · Какое сегодня число? · Заряд батареи'),('Программы','Открой калькулятор · Запусти блокнот · Открой YouTube'),('Мультимедиа','Громче · Тише · Выключи звук · Пауза · Следующий трек'),('Таймеры','Таймер на пять минут · Напомни через 10 минут сделать перерыв · Отмени таймеры'),('Поиск','Найди файл механика · Найди на Ютубе музыку · Загугли погоду · Сделай скриншот'),('Управление','Заблокируй компьютер · Отключи микрофон · Покажи команды')]
+BG='#101216'; RAIL='#171d19'; PANEL='#1a201d'; PANEL2='#293129'; BORDER='#343c34'; FG='#e8e8dc'; MUTED='#a6afa3'; GOLD='#e7c68b'; GREEN='#9ec6a6'; RED='#ee9b87'
+FONT='Segoe UI' if os.name=='nt' else 'DejaVu Sans'
+DEFAULT={'mic':False,'voice':True,'custom_apps':{},'autostart':False,'animation':True,'wake_profile':None,'voice_id':voices.DEFAULT_VOICE,'speech_aliases':{}}
+HELP=[('Новые команды','Покажи состояние системы · Поставь громкость на 40 процентов · Сколько будет 12 умножить на 17 · Повтори ответ · Открой настройки Нокса'),('Время и состояние','Сколько времени? · Какое сегодня число? · Заряд батареи'),('Программы','Открой калькулятор · Запусти блокнот · Открой YouTube'),('Мультимедиа','Громче · Тише · Выключи звук · Пауза · Следующий трек'),('Таймеры','Таймер на пять минут · Напомни через 10 минут сделать перерыв · Отмени таймеры'),('Поиск','Найди файл механика · Найди на Ютубе музыку · Загугли погоду · Сделай скриншот'),('Управление','Заблокируй компьютер · Отключи микрофон · Покажи команды')]
 KEYS={'volume_up':0xAF,'volume_down':0xAE,'mute_toggle':0xAD,'play_pause':0xB3,'next':0xB0,'previous':0xB1}
 
 def load_config():
@@ -30,6 +31,8 @@ def load_config():
         cfg=DEFAULT|obj
         if not isinstance(cfg.get('custom_apps'),dict): cfg['custom_apps']={}
         if cfg.get('voice_id') not in voices.VOICES:cfg['voice_id']=voices.DEFAULT_VOICE
+        if not isinstance(cfg.get('speech_aliases'),dict):cfg['speech_aliases']={}
+        cfg['speech_aliases']={k:v for k,v in cfg['speech_aliases'].items() if isinstance(k,str) and isinstance(v,str) and v in APP_NAMES}
         return cfg
     except (OSError,ValueError): return DEFAULT.copy()
 
@@ -55,29 +58,110 @@ def open_path(path):
     if not path.exists(): raise FileNotFoundError(str(path))
     os.startfile(str(path))
 
+def volume_endpoint():
+    from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+    speakers=AudioUtilities.GetSpeakers()
+    if hasattr(speakers,'EndpointVolume'):return speakers.EndpointVolume
+    from ctypes import cast, POINTER
+    from comtypes import CLSCTX_ALL
+    return cast(speakers.Activate(IAudioEndpointVolume._iid_,CLSCTX_ALL,None),POINTER(IAudioEndpointVolume))
+
 def media(action):
     if action in ('mute','unmute'):
-        # Explicit mute/unmute, not a toggle. pycaw API differs by release.
-        from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
-        speakers=AudioUtilities.GetSpeakers()
-        if hasattr(speakers,'EndpointVolume'): endpoint=speakers.EndpointVolume
-        else:
-            from ctypes import cast, POINTER
-            from comtypes import CLSCTX_ALL
-            endpoint=cast(speakers.Activate(IAudioEndpointVolume._iid_,CLSCTX_ALL,None),POINTER(IAudioEndpointVolume))
-        endpoint.SetMute(int(action=='mute'),None)
-        return
+        volume_endpoint().SetMute(int(action=='mute'),None);return
     key=KEYS[action]
     for _ in range(2 if action.startswith('volume_') else 1):
         ctypes.windll.user32.keybd_event(key,0,0,0); ctypes.windll.user32.keybd_event(key,0,2,0)
+
+def launcher_icon(stub):
+    """Replace the bundled launcher's icon resources in place, leaving its code intact."""
+    import struct
+    from PIL import Image,ImageDraw
+    data=bytearray(stub)
+    pe=struct.unpack_from('<I',data,0x3c)[0]
+    if data[pe:pe+4]!=b'PE\0\0':raise ValueError('Not a PE launcher')
+    count,opsize=struct.unpack_from('<H12xH',data,pe+6)
+    table=pe+24+opsize
+    for i in range(count):
+        off=table+40*i
+        if data[off:off+8].rstrip(b'\0')==b'.rsrc':
+            _,rva,rawsize,raw=struct.unpack_from('<IIII',data,off+8);break
+    else:raise ValueError('No icon resource section')
+    def entries(offset):
+        named,ids=struct.unpack_from('<HH',data,raw+offset+12)
+        return [struct.unpack_from('<II',data,raw+offset+16+i*8) for i in range(named+ids)]
+    def directory(entries_list,ident):
+        off=next(v for k,v in entries_list if k==ident)
+        if not off&0x80000000:raise ValueError('Missing resource directory')
+        return entries(off&0x7fffffff)
+    def leaf(name_entries):
+        _,leaf_offset=name_entries[0]
+        if leaf_offset&0x80000000:raise ValueError('Expected resource leaf')
+        leaf_offset+=raw
+        addr,size=struct.unpack_from('<II',data,leaf_offset)
+        pos=raw+addr-rva
+        if pos<raw or pos+size>raw+rawsize:raise ValueError('Invalid resource')
+        return leaf_offset,pos,size
+    types=entries(0);groups=directory(types,14);icons=directory(types,3)
+    _,group_off,group_size=leaf(directory(groups,groups[0][0]))
+    n=struct.unpack_from('<H',data,group_off+4)[0]
+    if 6+n*14>group_size:raise ValueError('Bad group icon')
+    for index in range(n):
+        pos=group_off+6+14*index
+        w,h,_,_,_,_,_,ident=struct.unpack_from('<BBBBHHIH',data,pos)
+        w=w or 256;h=h or 256
+        leaf_off,ico_off,maxsize=leaf(directory(icons,ident))
+        im=Image.new('RGB',(w,h),(18,23,20));d=ImageDraw.Draw(im)
+        def rect(a,b,c,e):return tuple(round(t*w/256) for t in (a,b,c,e))
+        d.ellipse(rect(35,35,221,221),outline=(231,198,139),width=max(1,w//20))
+        d.arc(rect(19,19,237,237),205,327,fill=(231,198,139),width=max(1,w//30))
+        d.ellipse(rect(166,34,197,65),fill=(255,226,164))
+        out=io.BytesIO();im.save(out,format='PNG',optimize=True);blob=out.getvalue()
+        if len(blob)>maxsize:continue
+        data[ico_off:ico_off+maxsize]=blob+b'\0'*(maxsize-len(blob))
+        struct.pack_into('<I',data,leaf_off+4,len(blob))
+        struct.pack_into('<BBHHI',data,pos+2,0,0,1,24,len(blob))
+    # No executable code or imports changed. Clear the checksum for the modified resource image.
+    struct.pack_into('<I',data,pe+24+64,0)
+    return bytes(data)
+
+def make_launcher_bytes():
+    """Use pip's redistribution-licensed GUI launcher and documented relative shebang."""
+    import struct,zipfile
+    import pip._vendor.distlib as distlib
+    resource=Path(distlib.__file__).parent
+    stub=(resource/'w64.exe').read_bytes()
+    try:stub=launcher_icon(stub)
+    except (ValueError,StopIteration,IndexError,OverflowError,struct.error):pass
+    entry=r"""import os, sys, runpy
+from pathlib import Path
+base = Path(sys.argv[0]).resolve().parent
+os.chdir(base)
+sys.path.insert(0, str(base))
+runpy.run_path(str(base / 'nox.py'), run_name='__main__')
+"""
+    script=io.BytesIO()
+    with zipfile.ZipFile(script,'w',compression=zipfile.ZIP_DEFLATED) as z:
+        z.writestr('__main__.py',entry)
+        z.writestr('LICENSE-distlib.txt',(resource/'LICENSE.txt').read_bytes())
+    return stub+br'#!<launcher_dir>\.venv\Scripts\pythonw.exe'+b'\n'+script.getvalue()
+
+def build_windows_launcher(base):
+    if os.name!='nt':raise RuntimeError('Создание EXE доступно на Windows.')
+    if not (base/'.venv'/'Scripts'/'pythonw.exe').is_file():raise RuntimeError('Сначала запусти install.cmd.')
+    target=base/'Nox.exe';temporary=base/'Nox.exe.nox-tmp'
+    try:
+        temporary.write_bytes(make_launcher_bytes());os.replace(temporary,target)
+    finally:temporary.unlink(missing_ok=True)
+    return target
 
 class Speaker:
     def __init__(self, events,voice_id=voices.DEFAULT_VOICE):
         self.events=events;self.jobs=queue.Queue();self.busy=threading.Event();self.closed=False;self.voice_id=voice_id
         threading.Thread(target=self.worker,daemon=True,name='speech').start()
-    def say(self,text):
+    def say(self,text,voice_id=None):
         if self.closed:return
-        self.busy.set();self.jobs.put((text,self.voice_id))
+        self.busy.set();self.jobs.put((text,voice_id or self.voice_id))
     def select(self,voice_id):
         if voice_id not in voices.VOICES:raise ValueError('Неизвестный голос')
         self.voice_id=voice_id
@@ -204,42 +288,475 @@ class Listener:
 class NoxApp:
     def __init__(self,root):
         self.root=root; self.cfg=load_config(); self.events=queue.Queue(); self.gate=WakeGate(); self.speaker=Speaker(self.events,self.cfg['voice_id']); self.listener=Listener(self.events,self.speaker,self.cfg.get('wake_profile'))
-        self.mic_on=False; self.mic_ready=False; self.waiting=False; self.timers={}; self.timer_serial=0; self.tray=None; self.tray_ready=False; self.closing=False; self.searching=False; self.conversation=Conversation(); self.updating=False; self.followup=False; self.voice_downloading=False; self.voice_refresh=None
-        root.title('Nox'); root.geometry('960x660'); root.minsize(800,560); root.configure(bg=BG); root.protocol('WM_DELETE_WINDOW',self.hide)
+        self.mic_on=False; self.mic_ready=False; self.waiting=False; self.timers={}; self.timer_serial=0; self.tray=None; self.tray_ready=False; self.closing=False; self.searching=False; self.conversation=Conversation(); self.updating=False; self.followup=False; self.voice_downloading=False; self.voice_refresh=None; self.last_reply=''; self.last_app=None; self.pending_correction=None; self.update_offer_data=None; self.current_page='home'; self.next_stats=0; self.log_entries=0; self.launcher_building=False
+        root.title('Nox'); root.geometry('1080x690'); root.minsize(860,575); root.configure(bg=BG); root.protocol('WM_DELETE_WINDOW',self.hide)
         self.anim_origin=time.monotonic(); self._ui(); self.setup_tray(); self.root.after(70,self.poll); self.root.after(500,self.tick); self.root.after(100,self.animate_orb)
         if self.cfg['mic']:self.root.after(350,self.enable_mic)
         if '--minimized' in sys.argv:self.root.after(1200,self.hide)
         self.log('Нокс','На связи. Введи команду или включи микрофон.')
-    def button(self,parent,text,command,primary=False):
-        return tk.Button(parent,text=text,command=command,bg=GOLD if primary else PANEL2,fg=BG if primary else FG,activebackground='#e8cc94' if primary else '#393e48',activeforeground=BG if primary else FG,relief='flat',bd=0,padx=15,pady=9,font=('Segoe UI',10,'bold' if primary else 'normal'),cursor='hand2')
+    def button(self,parent,text,command,primary=False,compact=False):
+        bg=GOLD if primary else PANEL2
+        fg=BG if primary else FG
+        hover='#e8cc94' if primary else '#353a36'
+        b=tk.Button(parent,text=text,command=command,bg=bg,fg=fg,activebackground=hover,
+                    activeforeground=fg,disabledforeground=MUTED,relief='flat',bd=0,highlightthickness=0,
+                    padx=12 if compact else 16,pady=7 if compact else 10,
+                    font=(FONT,10,'bold' if primary else 'normal'),cursor='hand2')
+        b.bind('<Enter>',lambda _:(b.configure(bg=hover) if str(b['state'])!='disabled' else None))
+        b.bind('<Leave>',lambda _:b.configure(bg=bg))
+        return b
+
+    def label(self,parent,text='',size=10,color=FG,bg=None,bold=False,**kw):
+        return tk.Label(parent,text=text,font=(FONT,size,'bold' if bold else 'normal'),
+                        bg=bg or parent.cget('bg'),fg=color,anchor='w',**kw)
+
+    def card(self,parent,**kw):
+        return tk.Frame(parent,bg=PANEL,highlightthickness=1,highlightbackground=BORDER,**kw)
+
+    def field(self,parent,variable=None,**kw):
+        return tk.Entry(parent,textvariable=variable,bg='#101512',fg=FG,insertbackground=GOLD,
+                        highlightthickness=1,highlightbackground=BORDER,highlightcolor=GOLD,
+                        relief='flat',font=(FONT,11),**kw)
+
+    def check(self,parent,text,variable,command):
+        return tk.Checkbutton(parent,text=text,variable=variable,command=command,
+                              bg=parent.cget('bg'),fg=FG,activebackground=parent.cget('bg'),
+                              activeforeground=FG,selectcolor=BG,font=(FONT,10),
+                              highlightthickness=0,bd=0,anchor='w',cursor='hand2')
+
+    def listbox(self,parent,**kw):
+        return tk.Listbox(parent,bg='#111613',fg=FG,selectbackground='#484533',
+                          selectforeground='#fff1bd',relief='flat',bd=0,highlightthickness=1,
+                          highlightbackground=BORDER,highlightcolor=GOLD,font=kw.pop('font',(FONT,11)),
+                          activestyle='none',exportselection=False,**kw)
+
     def _ui(self):
-        top=tk.Frame(self.root,bg=BG); top.pack(fill='x',padx=24,pady=(19,12))
-        brand=tk.Frame(top,bg=BG); brand.pack(side='left')
-        tk.Label(brand,text='N O X',fg=GOLD,bg=BG,font=('Segoe UI Semibold',29)).pack(side='left')
-        tk.Label(brand,text='  ●  ЛОКАЛЬНО',fg=MUTED,bg=BG,font=('Segoe UI',9)).pack(side='left',padx=9)
-        self.button(top,'Настройки',self.settings).pack(side='right');self.button(top,'Команды',self.help_window).pack(side='right',padx=8)
-        tk.Frame(self.root,bg='#292c31',height=1).pack(fill='x',padx=24)
-        body=tk.Frame(self.root,bg=BG);body.pack(fill='both',expand=True,padx=24,pady=(12,12));body.grid_columnconfigure(0,weight=1,minsize=320,uniform='panes');body.grid_columnconfigure(1,weight=1,minsize=320,uniform='panes');body.grid_rowconfigure(0,weight=1)
-        side=tk.Frame(body,bg=BG,padx=4,pady=8);side.grid(row=0,column=0,sticky='nsew',padx=(0,12))
-        self.canvas=tk.Canvas(side,width=300,height=270,bg=BG,highlightthickness=0);self.canvas.pack(fill='both',expand=True,pady=(0,4));self.orb=DigitalOrb(self.canvas)
-        self.status=tk.Label(side,text='Микрофон выключен',fg=FG,bg=BG,font=('Segoe UI Semibold',14),wraplength=310,justify='center');self.status.pack(pady=(4,4))
-        self.sub=tk.Label(side,text='Команды доступны с клавиатуры',fg=MUTED,bg=BG,font=('Segoe UI',10),wraplength=310,justify='center');self.sub.pack(pady=(0,10))
-        controls=tk.Frame(side,bg=BG);controls.pack(fill='x',pady=4);controls.grid_columnconfigure(0,weight=1);controls.grid_columnconfigure(1,weight=1)
-        self.mic_button=self.button(controls,'Включить микрофон',self.toggle_mic);self.mic_button.grid(row=0,column=0,sticky='ew',padx=(0,5))
-        self.arm_button=self.button(controls,'Слушать команду',self.arm,True);self.arm_button.grid(row=0,column=1,sticky='ew',padx=(5,0))
-        self.voice_var=tk.BooleanVar(value=bool(self.cfg['voice']));tk.Checkbutton(side,text='Озвучивать ответы',variable=self.voice_var,command=self.change_voice,bg=BG,fg=MUTED,activebackground=BG,activeforeground=FG,selectcolor=PANEL2,font=('Segoe UI',10)).pack(anchor='center',pady=4)
-        self.timer_label=tk.Label(side,text='Нет активных таймеров',fg=MUTED,bg=BG,wraplength=305,font=('Segoe UI',10),justify='center');self.timer_label.pack(anchor='center',pady=(0,3))
-        right=tk.Frame(body,bg=PANEL,padx=16,pady=16,highlightthickness=1,highlightbackground='#282c32');right.grid(row=0,column=1,sticky='nsew');right.grid_rowconfigure(2,weight=1);right.grid_columnconfigure(0,weight=1)
-        header=tk.Frame(right,bg=PANEL);header.grid(row=0,column=0,columnspan=2,sticky='ew',pady=(0,12))
-        tk.Label(header,text='Диалог',fg=FG,bg=PANEL,font=('Segoe UI Semibold',15)).pack(side='left')
-        self.button(header,'Очистить',self.clear_log).pack(side='right')
-        tk.Frame(right,bg='#292c31',height=1).grid(row=1,column=0,columnspan=2,sticky='ew',pady=(0,10))
-        self.logbox=tk.Text(right,wrap='word',state='disabled',width=1,height=1,bg=PANEL,fg=FG,bd=0,highlightthickness=0,font=('Segoe UI',11),padx=5,pady=5,insertbackground=FG);self.logbox.grid(row=2,column=0,sticky='nsew')
-        scroll=ttk.Scrollbar(right,command=self.logbox.yview,orient='vertical');scroll.grid(row=2,column=1,sticky='ns');self.logbox.configure(yscrollcommand=scroll.set);self.logbox.tag_configure('who',foreground=GOLD,font=('Segoe UI Semibold',10),spacing1=5);self.logbox.tag_configure('you',foreground=MUTED,font=('Segoe UI Semibold',10),spacing1=5);self.logbox.tag_configure('msg',foreground=FG,spacing3=12)
-        cmd=tk.Frame(right,bg=PANEL);cmd.grid(row=3,column=0,columnspan=2,sticky='ew',pady=(12,0));cmd.grid_columnconfigure(0,weight=1)
-        self.entry=tk.Entry(cmd,bg='#0e1014',fg=FG,insertbackground=FG,highlightthickness=1,highlightbackground='#30343a',highlightcolor=GOLD,relief='flat',font=('Segoe UI',12));self.entry.grid(row=0,column=0,sticky='ew',ipady=10,padx=(0,8));self.entry.bind('<Return>',lambda _:self.submit());self.button(cmd,'Отправить',self.submit,True).grid(row=0,column=1)
-        tk.Frame(self.root,bg='#292c31',height=1).pack(fill='x',padx=24)
-        foot=tk.Frame(self.root,bg=BG);foot.pack(fill='x',padx=24,pady=(8,10));tk.Label(foot,text=f'v{updater.current_version(BASE)}  •  Локальный режим',bg=BG,fg=MUTED,font=('Segoe UI',9)).pack(side='left');self.button(foot,'Выйти',self.quit).pack(side='right');self.button(foot,'Обновления',self.check_update).pack(side='right',padx=8);self.button(foot,'Свернуть',self.hide).pack(side='right',padx=8);self.entry.focus_set()
+        self.root.grid_columnconfigure(1,weight=1);self.root.grid_rowconfigure(0,weight=1)
+        self.root.option_add('*tearOff',False)
+        style=ttk.Style(self.root)
+        try:style.theme_use('clam')
+        except tk.TclError:pass
+        style.configure('TScrollbar',background='#373d35',troughcolor=BG,bordercolor=BG,
+                        arrowcolor=MUTED,lightcolor='#373d35',darkcolor='#373d35')
+        style.configure('TCombobox',fieldbackground=PANEL2,background=PANEL2,foreground=FG,
+                        arrowcolor=GOLD,selectbackground='#4d4934',selectforeground=FG,padding=6)
+        style.map('TCombobox',fieldbackground=[('readonly',PANEL2)],foreground=[('readonly',FG)],
+                  selectbackground=[('readonly',PANEL2)],selectforeground=[('readonly',FG)])
+        style.configure('Nox.Horizontal.TProgressbar',troughcolor=BG,background=GOLD,bordercolor=BORDER,
+                        lightcolor=GOLD,darkcolor=GOLD)
+        self.voice_var=tk.BooleanVar(value=bool(self.cfg['voice']))
+        self.pages={};self.nav={};self.settings_tabs={};self.settings_buttons={}
+        rail=tk.Frame(self.root,bg=RAIL,width=174);rail.grid(row=0,column=0,sticky='nsew');rail.pack_propagate(False)
+        brand=tk.Frame(rail,bg=RAIL);brand.pack(fill='x',padx=18,pady=(24,26))
+        mark=tk.Canvas(brand,width=32,height=32,background=RAIL,highlightthickness=0)
+        mark.pack(side='left',padx=(0,8))
+        mark.create_oval(5,5,27,27,outline=GOLD,width=2)
+        mark.create_arc(2,2,30,30,start=30,extent=99,style='arc',outline=GOLD,width=2)
+        mark.create_oval(21,3,26,8,fill=GOLD,outline=GOLD)
+        self.label(brand,'N O X',20,GOLD,RAIL,True).pack(side='left')
+        navigation=(('home','⌂  Диалог'),('commands','≡  Команды'),('files','▤  Файлы'),
+                    ('settings','⚙  Настройки'),('updates','↻  Обновления'))
+        for key,title in navigation:
+            slot=tk.Frame(rail,bg=RAIL);slot.pack(fill='x',padx=11,pady=3)
+            stripe=tk.Frame(slot,bg=RAIL,width=3);stripe.pack(side='left',fill='y')
+            b=tk.Button(slot,text=title,command=lambda k=key:self.page(k),relief='flat',bd=0,
+                        bg=RAIL,fg=MUTED,activebackground=PANEL2,activeforeground=FG,
+                        padx=11,pady=12,anchor='w',font=(FONT,11),cursor='hand2',highlightthickness=0)
+            b.pack(side='left',fill='x',expand=True);self.nav[key]=(b,stripe)
+        rail_bottom=tk.Frame(rail,bg=RAIL);rail_bottom.pack(side='bottom',fill='x',padx=13,pady=14)
+        self.label(rail_bottom,'●  Локально',10,GREEN,RAIL,True).pack(anchor='w',padx=3,pady=(0,6))
+        self.rail_voice=self.label(rail_bottom,'',9,MUTED,RAIL,wraplength=143,justify='left')
+        self.rail_voice.pack(anchor='w',padx=3)
+        self.label(rail_bottom,'v'+updater.current_version(BASE),9,MUTED,RAIL).pack(anchor='w',padx=3,pady=(2,13))
+        tk.Frame(rail_bottom,bg=BORDER,height=1).pack(fill='x',pady=(0,9))
+        self.button(rail_bottom,'Свернуть',self.hide,compact=True).pack(fill='x',pady=(0,5))
+        self.button(rail_bottom,'Выход',self.quit,compact=True).pack(fill='x')
+        main=tk.Frame(self.root,bg=BG);main.grid(row=0,column=1,sticky='nsew')
+        main.grid_columnconfigure(0,weight=1);main.grid_rowconfigure(1,weight=1)
+        header=tk.Frame(main,bg=BG);header.grid(row=0,column=0,sticky='ew',padx=22,pady=(17,12))
+        self.page_title=self.label(header,'Диалог',24,FG,bold=True);self.page_title.pack(side='left')
+        self.header_status=self.label(header,'● Микрофон выключен',10,MUTED,bold=True)
+        self.header_status.pack(side='right')
+        self.shell=tk.Frame(main,bg=BG);self.shell.grid(row=1,column=0,sticky='nsew',padx=22,pady=(0,13))
+        self.shell.grid_columnconfigure(0,weight=1);self.shell.grid_rowconfigure(0,weight=1)
+        for key,_ in navigation:
+            page=tk.Frame(self.shell,bg=BG);page.grid(row=0,column=0,sticky='nsew');page.grid_remove();self.pages[key]=page
+        self.build_home(self.pages['home'])
+        self.build_commands(self.pages['commands'])
+        self.build_files(self.pages['files'])
+        self.build_settings(self.pages['settings'])
+        self.build_updates(self.pages['updates'])
+        footer=tk.Frame(main,bg=BG);footer.grid(row=2,column=0,sticky='ew',padx=22,pady=(0,12))
+        self.sys_footer=self.label(footer,'Распознавание и голос работают на устройстве',9,MUTED)
+        self.sys_footer.pack(side='left')
+        self.footer_task=self.label(footer,'',9,MUTED);self.footer_task.pack(side='right')
+        self.page('home')
+        self.root.bind('<Control-l>',lambda _:self.focus_input())
+        self.root.bind('<Escape>',lambda _:self.cancel_clarification())
+        self.refresh_voice()
+
+    def page(self,key):
+        if key not in self.pages:return
+        for name,pg in self.pages.items():
+            if name==key:pg.grid()
+            else:pg.grid_remove()
+        self.current_page=key
+        titles={'home':'Диалог','commands':'Команды','files':'Поиск файлов','settings':'Настройки','updates':'Обновления'}
+        self.page_title.configure(text=titles[key])
+        for name,(b,stripe) in self.nav.items():
+            active=name==key
+            b.configure(bg='#2b3026' if active else RAIL,fg=GOLD if active else MUTED)
+            stripe.configure(bg=GOLD if active else RAIL)
+        if key=='home':self.entry.focus_set()
+        elif key=='settings':self.refresh_voice();self.refresh_programs();self.refresh_corrections()
+
+    def focus_input(self):
+        self.page('home');self.entry.focus_set();return 'break'
+
+    def quick_command(self,phrase):
+        self.page('home');self.handle(phrase)
+
+    def build_home(self,home):
+        home.grid_columnconfigure(0,weight=4,minsize=238);home.grid_columnconfigure(1,weight=6,minsize=340)
+        home.grid_rowconfigure(0,weight=1)
+        left=self.card(home);left.grid(row=0,column=0,sticky='nsew',padx=(0,12))
+        left.grid_columnconfigure(0,weight=1);left.grid_rowconfigure(1,weight=1,minsize=155)
+        self.label(left,'Голосовое управление',12,FG,bold=True).grid(row=0,column=0,sticky='w',padx=15,pady=(15,4))
+        self.canvas=tk.Canvas(left,width=232,height=210,bg='#101216',highlightthickness=0)
+        self.canvas.grid(row=1,column=0,sticky='nsew',padx=12,pady=6);self.orb=DigitalOrb(self.canvas)
+        self.status=tk.Label(left,text='Микрофон выключен',fg=FG,bg=PANEL,font=(FONT,15,'bold'),
+                             wraplength=250,justify='center')
+        self.status.grid(row=2,column=0,padx=10,pady=(7,4))
+        self.sub=tk.Label(left,text='Включи микрофон, чтобы говорить с Ноксом',fg=MUTED,bg=PANEL,
+                          font=(FONT,10),wraplength=250,justify='center')
+        self.sub.grid(row=3,column=0,padx=12,pady=(0,11))
+        controls=tk.Frame(left,bg=PANEL);controls.grid(row=4,column=0,sticky='ew',padx=12,pady=(0,5))
+        controls.grid_columnconfigure(0,weight=1);controls.grid_columnconfigure(1,weight=1)
+        self.mic_button=self.button(controls,'Микрофон: выкл',self.toggle_mic,compact=True)
+        self.mic_button.grid(row=0,column=0,sticky='ew',padx=(0,5))
+        self.arm_button=self.button(controls,'Слушать',self.arm,True,compact=True)
+        self.arm_button.grid(row=0,column=1,sticky='ew',padx=(5,0))
+        self.check(left,'Озвучивать ответы',self.voice_var,self.change_voice).grid(row=5,column=0,sticky='w',padx=13,pady=(2,8))
+        tcard=tk.Frame(left,bg='#1c211c');tcard.grid(row=6,column=0,sticky='ew',padx=12,pady=(0,12))
+        self.label(tcard,'Таймеры',10,GOLD,bold=True).pack(anchor='w',padx=10,pady=(8,2))
+        self.timer_label=self.label(tcard,'Нет активных таймеров',10,MUTED,wraplength=230,justify='left')
+        self.timer_label.pack(anchor='w',padx=10,pady=(0,8))
+
+        right=self.card(home);right.grid(row=0,column=1,sticky='nsew');right.grid_columnconfigure(0,weight=1)
+        right.grid_rowconfigure(2,weight=1)
+        top=tk.Frame(right,bg=PANEL);top.grid(row=0,column=0,columnspan=2,sticky='ew',padx=15,pady=(12,7))
+        self.label(top,'Разговор',12,FG,bold=True).pack(side='left')
+        self.button(top,'Очистить',self.clear_log,compact=True).pack(side='right')
+        tk.Frame(right,bg=BORDER,height=1).grid(row=1,column=0,columnspan=2,sticky='ew',padx=15,pady=(0,6))
+        self.logbox=tk.Text(right,wrap='word',state='disabled',width=1,height=1,bg=PANEL,fg=FG,bd=0,
+                            highlightthickness=0,font=(FONT,11),padx=10,pady=6,insertbackground=FG)
+        self.logbox.grid(row=2,column=0,sticky='nsew',padx=(8,0))
+        sc=ttk.Scrollbar(right,command=self.logbox.yview,orient='vertical')
+        sc.grid(row=2,column=1,sticky='ns',padx=(0,6));self.logbox.config(yscrollcommand=sc.set)
+        for tag,color in (('who',GOLD),('you',GREEN),('system',MUTED)):
+            self.logbox.tag_configure(tag,foreground=color,font=(FONT,9,'bold'),spacing1=10,lmargin1=5,lmargin2=5)
+        self.logbox.tag_configure('msg',foreground=FG,spacing3=12,lmargin1=5,lmargin2=5,rmargin=4)
+        self.logbox.tag_configure('sysmsg',foreground=MUTED,font=(FONT,9),spacing3=6,lmargin1=5,lmargin2=5,rmargin=4)
+        self.clarify_frame=tk.Frame(right,bg=PANEL);self.clarify_frame.grid(row=3,column=0,columnspan=2,sticky='ew',padx=15,pady=(3,7))
+        self.clarify_frame.grid_remove()
+        chips=tk.Frame(right,bg=PANEL);chips.grid(row=4,column=0,columnspan=2,sticky='ew',padx=15,pady=(3,7))
+        for i,(label,phrase) in enumerate((('YouTube','открой ютуб'),('Заряд','заряд батареи'),('Время','сколько времени'))):
+            chips.grid_columnconfigure(i,weight=1);self.button(chips,label,lambda p=phrase:self.quick_command(p),compact=True).grid(row=0,column=i,sticky='ew',padx=(0,6) if i<2 else 0)
+        cmd=tk.Frame(right,bg=PANEL);cmd.grid(row=5,column=0,columnspan=2,sticky='ew',padx=15,pady=(0,13));cmd.grid_columnconfigure(0,weight=1)
+        self.entry=self.field(cmd);self.entry.grid(row=0,column=0,sticky='ew',ipady=9,padx=(0,8));self.entry.bind('<Return>',lambda _:self.submit())
+        self.button(cmd,'Отправить',self.submit,True).grid(row=0,column=1)
+
+    def build_commands(self,pg):
+        pg.grid_columnconfigure(0,weight=1);pg.grid_rowconfigure(2,weight=1)
+        self.label(pg,'Выбери команду или произнеси её по имени Нокс.',11,MUTED,wraplength=650).grid(row=0,column=0,sticky='w',pady=(0,10))
+        self.command_search=tk.StringVar()
+        search=self.field(pg,self.command_search);search.grid(row=1,column=0,sticky='ew',ipady=9,pady=(0,10))
+        self.command_search.trace_add('write',lambda *_:self.refresh_commands())
+        panel=self.card(pg);panel.grid(row=2,column=0,sticky='nsew')
+        panel.grid_rowconfigure(0,weight=1);panel.grid_columnconfigure(0,weight=1)
+        self.commands_list=self.listbox(panel)
+        self.commands_list.grid(row=0,column=0,sticky='nsew',padx=(12,0),pady=12)
+        sc=ttk.Scrollbar(panel,orient='vertical',command=self.commands_list.yview);sc.grid(row=0,column=1,sticky='ns',padx=(2,12),pady=12)
+        self.commands_list.config(yscrollcommand=sc.set)
+        self.commands_list.bind('<Double-Button-1>',lambda _:self.insert_command())
+        row=tk.Frame(pg,bg=BG);row.grid(row=3,column=0,sticky='ew',pady=(10,0))
+        self.command_count=self.label(row,'',10,MUTED);self.command_count.pack(side='left')
+        self.button(row,'Вставить в диалог',self.insert_command,True).pack(side='right')
+        self.refresh_commands()
+
+    def refresh_commands(self):
+        q=normalize(self.command_search.get());self.command_results=[]
+        self.commands_list.delete(0,'end')
+        for category,phrases in HELP:
+            for phrase in phrases.split(' · '):
+                if q and q not in normalize(category+' '+phrase):continue
+                self.command_results.append(phrase)
+                self.commands_list.insert('end',f'{category}  /  {phrase}')
+        self.command_count.configure(text=f'Доступно команд: {len(self.command_results)}')
+
+    def insert_command(self):
+        selected=self.commands_list.curselection()
+        if not selected:return
+        phrase=self.command_results[selected[0]];self.page('home')
+        self.entry.delete(0,'end');self.entry.insert(0,phrase);self.entry.focus_set()
+
+    def build_files(self,pg):
+        pg.grid_columnconfigure(0,weight=1);pg.grid_rowconfigure(2,weight=1)
+        controls=tk.Frame(pg,bg=BG);controls.grid(row=0,column=0,sticky='ew');controls.grid_columnconfigure(0,weight=1)
+        self.file_query=tk.StringVar();e=self.field(controls,self.file_query);e.grid(row=0,column=0,sticky='ew',ipady=9,padx=(0,8))
+        e.bind('<Return>',lambda _:self.search_from_page())
+        self.button(controls,'Найти',self.search_from_page,True).grid(row=0,column=1)
+        self.file_status=self.label(pg,'Поиск по именам в документах, загрузках и на рабочем столе.',10,MUTED,wraplength=650)
+        self.file_status.grid(row=1,column=0,sticky='w',pady=10)
+        panel=self.card(pg);panel.grid(row=2,column=0,sticky='nsew');panel.grid_rowconfigure(0,weight=1);panel.grid_columnconfigure(0,weight=1)
+        self.files_list=self.listbox(panel,font=(FONT,10));self.files_list.grid(row=0,column=0,sticky='nsew',padx=(10,0),pady=(10,0))
+        vs=ttk.Scrollbar(panel,orient='vertical',command=self.files_list.yview);vs.grid(row=0,column=1,sticky='ns',padx=(3,10),pady=(10,0))
+        hs=ttk.Scrollbar(panel,orient='horizontal',command=self.files_list.xview);hs.grid(row=1,column=0,sticky='ew',padx=(10,0),pady=4)
+        self.files_list.configure(yscrollcommand=vs.set,xscrollcommand=hs.set)
+        self.files_list.bind('<Double-Button-1>',lambda _:self.open_result())
+        row=tk.Frame(pg,bg=BG);row.grid(row=3,column=0,sticky='ew',pady=(10,0))
+        self.button(row,'Открыть файл',self.open_result,True).pack(side='right')
+        self.button(row,'Показать в папке',self.reveal_result).pack(side='right',padx=8)
+        self.file_results=[]
+
+    def search_from_page(self):
+        query=self.file_query.get().strip()
+        if not query:self.file_status.configure(text='Введи название файла.');return
+        self.start_search(query)
+
+    def open_result(self):
+        sel=self.files_list.curselection()
+        if not sel:return
+        try:open_path(self.file_results[sel[0]])
+        except Exception as e:self.file_status.configure(text=f'Не получилось открыть: {e}',fg=RED)
+
+    def reveal_result(self):
+        sel=self.files_list.curselection()
+        if not sel:return
+        try:subprocess.Popen(['explorer.exe','/select,',self.file_results[sel[0]]],shell=False)
+        except Exception as e:self.file_status.configure(text=f'Не получилось открыть папку: {e}',fg=RED)
+
+    def build_settings(self,pg):
+        pg.grid_columnconfigure(0,weight=1);pg.grid_rowconfigure(1,weight=1)
+        bar=tk.Frame(pg,bg=BG);bar.grid(row=0,column=0,sticky='ew',pady=(0,12))
+        for i,(key,title) in enumerate((('voice','Голос'),('mic','Микрофон'),('apps','Программы'),('app','Приложение'))):
+            bar.grid_columnconfigure(i,weight=1)
+            b=tk.Button(bar,text=title,command=lambda k=key:self.settings_tab(k),font=(FONT,11),
+                        bg=PANEL2,fg=MUTED,activebackground='#343b30',activeforeground=GOLD,
+                        relief='flat',bd=0,highlightthickness=0,padx=10,pady=10,cursor='hand2')
+            b.grid(row=0,column=i,sticky='ew',padx=(0,7) if i<3 else 0);self.settings_buttons[key]=b
+        content=tk.Frame(pg,bg=BG);content.grid(row=1,column=0,sticky='nsew')
+        content.grid_columnconfigure(0,weight=1);content.grid_rowconfigure(0,weight=1)
+        for key in ('voice','mic','apps','app'):
+            p=tk.Frame(content,bg=BG);p.grid(row=0,column=0,sticky='nsew');p.grid_remove();self.settings_tabs[key]=p
+        self.build_voice(self.settings_tabs['voice']);self.build_mic(self.settings_tabs['mic'])
+        self.build_apps(self.settings_tabs['apps']);self.build_app(self.settings_tabs['app'])
+        self.settings_tab('voice')
+
+    def settings_tab(self,key):
+        self.current_settings=key
+        for name,p in self.settings_tabs.items():
+            if name==key:p.grid()
+            else:p.grid_remove()
+            self.settings_buttons[name].configure(bg='#454735' if name==key else PANEL2,fg=GOLD if name==key else MUTED)
+        if key=='voice':self.refresh_voice()
+        elif key=='mic':self.refresh_corrections()
+        elif key=='apps':self.refresh_programs()
+
+    def build_voice(self,pg):
+        pg.grid_columnconfigure(0,weight=1,minsize=205);pg.grid_columnconfigure(1,weight=1,minsize=250)
+        pg.grid_rowconfigure(0,weight=1)
+        left=self.card(pg);left.grid(row=0,column=0,sticky='nsew',padx=(0,12))
+        self.label(left,'Голоса',14,FG,bold=True).pack(anchor='w',padx=15,pady=(14,5))
+        self.label(left,'Только выбранная модель скачивается.',10,MUTED,wraplength=230).pack(anchor='w',padx=15,pady=(0,10))
+        self.voice_keys=list(voices.VOICES)
+        self.voice_list=self.listbox(left,height=8);self.voice_list.pack(fill='both',expand=True,padx=12,pady=(0,12))
+        self.voice_list.bind('<<ListboxSelect>>',lambda _:self.voice_selection())
+        right=self.card(pg);right.grid(row=0,column=1,sticky='nsew',padx=(0,0))
+        self.voice_name=self.label(right,'',17,FG,bold=True,wraplength=260);self.voice_name.pack(anchor='w',padx=17,pady=(18,8))
+        self.voice_detail=self.label(right,'',11,MUTED,wraplength=260,justify='left');self.voice_detail.pack(anchor='w',padx=17,pady=(0,12))
+        self.voice_progress=ttk.Progressbar(right,style='Nox.Horizontal.TProgressbar',mode='determinate',maximum=100)
+        self.voice_progress.pack(fill='x',padx=17,pady=(0,10))
+        self.voice_dl_text=self.label(right,'',10,MUTED,wraplength=260,justify='left');self.voice_dl_text.pack(anchor='w',padx=17,pady=(0,10))
+        self.voice_use=self.button(right,'Использовать',self.choose_voice,True);self.voice_use.pack(fill='x',padx=17,pady=(0,8))
+        self.button(right,'Послушать образец',self.preview_voice).pack(fill='x',padx=17,pady=(0,8))
+        self.button(right,'Проверить текущий голос',lambda:self.speaker.say('Я Нокс. Все системы в норме. Чем могу помочь?')).pack(fill='x',padx=17,pady=(0,8))
+        self.check(right,'Озвучивать ответы',self.voice_var,self.change_voice).pack(anchor='w',padx=16,pady=(3,12))
+
+    def refresh_voice(self):
+        if not hasattr(self,'voice_list'):return
+        sel=self.voice_list.curselection();key=self.voice_keys[sel[0]] if sel else self.cfg['voice_id']
+        self.voice_list.delete(0,'end')
+        for v in self.voice_keys:
+            prefix='● ' if v==self.cfg['voice_id'] else '   '
+            self.voice_list.insert('end',prefix+voices.VOICES[v][0].split(' · ')[0]+('  ✓' if voices.installed(v) else ''))
+        idx=self.voice_keys.index(key) if key in self.voice_keys else 0
+        self.voice_list.selection_set(idx);self.voice_list.see(idx);self.voice_selection()
+        self.rail_voice.configure(text='Голос: '+voices.VOICES[self.cfg['voice_id']][0].split(' · ')[0])
+
+    def selected_voice(self):
+        sel=self.voice_list.curselection()
+        return self.voice_keys[sel[0]] if sel else self.cfg['voice_id']
+
+    def voice_selection(self):
+        v=self.selected_voice();active=v==self.cfg['voice_id'];installed=voices.installed(v)
+        self.voice_name.configure(text=voices.VOICES[v][0].split(' · ')[0])
+        self.voice_detail.configure(text=('Текущий голос · ' if active else '')+('Уже на устройстве. Работает без интернета.' if installed else 'Нужно загрузить примерно 64 МБ. После загрузки интернет не нужен.'))
+        self.voice_use.configure(text='Используется' if active and installed else 'Использовать' if installed else 'Скачать и использовать',
+                                 state='disabled' if self.voice_downloading or (active and installed) else 'normal')
+
+    def preview_voice(self):
+        key=self.selected_voice()
+        if voices.installed(key):self.speaker.say('Я Нокс. Все системы в норме. Чем могу помочь?',voice_id=key)
+        else:webbrowser.open(voices.sample_url(key))
+
+    def choose_voice(self):
+        v=self.selected_voice()
+        if self.voice_downloading:return
+        if voices.installed(v):self.activate_voice(v);self.refresh_voice();return
+        self.voice_downloading=True;self.voice_progress['value']=0
+        self.voice_dl_text.configure(text='Загрузка выбранного голоса…',fg=MUTED);self.voice_selection()
+        self.log('Система','Загружаю голос: '+voices.VOICES[v][0])
+        def work():
+            last=[0]
+            def progress(done,total):
+                step=done//1_000_000
+                if step!=last[0]:last[0]=step;self.events.put(('voice_progress',(done,total)))
+            try:voices.install_voice(v,progress);self.events.put(('voice_downloaded',v))
+            except Exception as e:self.events.put(('voice_download_error',str(e)))
+        threading.Thread(target=work,daemon=True,name='voice-download').start()
+
+    def build_mic(self,pg):
+        pg.grid_columnconfigure(0,weight=1);pg.grid_rowconfigure(1,weight=1)
+        card=self.card(pg);card.grid(row=0,column=0,sticky='ew',pady=(0,10))
+        self.label(card,'Распознавание речи',14,FG,bold=True).pack(anchor='w',padx=15,pady=(14,6))
+        self.mic_detail=self.label(card,'Микрофон выключен',10,MUTED,wraplength=630);self.mic_detail.pack(anchor='w',padx=15,pady=(0,7))
+        self.mic_meter=ttk.Progressbar(card,style='Nox.Horizontal.TProgressbar',mode='determinate',maximum=100)
+        self.mic_meter.pack(fill='x',padx=15,pady=(0,9))
+        row=tk.Frame(card,bg=PANEL);row.pack(fill='x',padx=15,pady=(0,8))
+        self.button(row,'Вкл. / выкл. микрофон',self.toggle_mic,compact=True).pack(side='left')
+        self.button(row,'Обучить имя «Нокс»',self.train_name,True,compact=True).pack(side='left',padx=8)
+        self.calibration_text=self.label(card,'',10,MUTED,wraplength=630);self.calibration_text.pack(anchor='w',padx=15,pady=(0,10))
+        card=self.card(pg);card.grid(row=1,column=0,sticky='nsew')
+        self.label(card,'Запомненные исправления речи',14,FG,bold=True).pack(anchor='w',padx=15,pady=(12,3))
+        self.label(card,'Когда Нокс предлагает программу, нажми «Запомнить и открыть». Исправления остаются только на ноутбуке.',10,MUTED,wraplength=600,justify='left').pack(anchor='w',padx=15,pady=(0,8))
+        self.corrections_list=self.listbox(card,height=4);self.corrections_list.pack(fill='both',expand=True,padx=15,pady=(0,9))
+        self.button(card,'Удалить исправление',self.remove_correction,compact=True).pack(anchor='w',padx=15,pady=(0,12))
+
+    def train_name(self):
+        self.gate.cancel();self.conversation.clear();self.clear_clarification();self.listener.request_calibration()
+        self.calibration_text.configure(text='Произнеси «Нокс» 3 раза, каждый раз дожидаясь принятия образца.',fg=GOLD)
+        self.log('Система','Обучение имени. Скажи «Нокс» три раза, с паузой.')
+        if not self.mic_on:self.enable_mic()
+
+    def refresh_corrections(self):
+        if not hasattr(self,'corrections_list'):return
+        self.correction_keys=list(self.cfg['speech_aliases'])
+        self.corrections_list.delete(0,'end')
+        for key in self.correction_keys:self.corrections_list.insert('end',f'{key}  →  {APP_NAMES[self.cfg["speech_aliases"][key]]}')
+
+    def remove_correction(self):
+        sel=self.corrections_list.curselection()
+        if sel:
+            del self.cfg['speech_aliases'][self.correction_keys[sel[0]]];self.persist();self.refresh_corrections()
+
+    def build_apps(self,pg):
+        pg.grid_columnconfigure(0,weight=1);pg.grid_rowconfigure(0,weight=1)
+        card=self.card(pg);card.grid(row=0,column=0,sticky='nsew',pady=(0,12))
+        self.label(card,'Свои программы и игры',14,FG,bold=True).pack(anchor='w',padx=15,pady=(14,4))
+        self.label(card,'Добавь свою программу, затем скажи «открой» и её название.',10,MUTED,wraplength=600).pack(anchor='w',padx=15,pady=(0,10))
+        self.program_list=self.listbox(card,height=5);self.program_list.pack(fill='both',expand=True,padx=15,pady=(0,10))
+        self.button(card,'Удалить выбранную',self.remove_program,compact=True).pack(anchor='w',padx=15,pady=(0,12))
+        add=self.card(pg);add.grid(row=1,column=0,sticky='ew');add.grid_columnconfigure(1,weight=1)
+        self.label(add,'Добавить программу',13,FG,bold=True).grid(row=0,column=0,columnspan=3,sticky='w',padx=15,pady=(12,8))
+        self.program_name=tk.StringVar();self.program_path=tk.StringVar()
+        self.label(add,'Фраза',10,MUTED).grid(row=1,column=0,sticky='w',padx=15,pady=5)
+        self.field(add,self.program_name).grid(row=1,column=1,columnspan=2,sticky='ew',padx=(0,15),ipady=6)
+        self.label(add,'Файл',10,MUTED).grid(row=2,column=0,sticky='w',padx=15,pady=7)
+        self.field(add,self.program_path).grid(row=2,column=1,sticky='ew',ipady=6)
+        self.button(add,'Обзор',self.browse_program,compact=True).grid(row=2,column=2,padx=(8,15))
+        self.program_status=self.label(add,'',10,MUTED,wraplength=410);self.program_status.grid(row=3,column=0,columnspan=2,sticky='w',padx=15,pady=(2,12))
+        self.button(add,'Добавить',self.add_program,True,compact=True).grid(row=3,column=2,padx=(8,15),pady=(2,12))
+
+    def refresh_programs(self):
+        if not hasattr(self,'program_list'):return
+        self.program_keys=list(self.cfg['custom_apps']);self.program_list.delete(0,'end')
+        for name in self.program_keys:self.program_list.insert('end',f'{name}  →  {self.cfg["custom_apps"][name]}')
+
+    def browse_program(self):
+        path=filedialog.askopenfilename(parent=self.root,title='Выбери программу или ярлык',filetypes=[('Программы и ярлыки','*.exe *.lnk *.url'),('Все файлы','*.*')])
+        if path:self.program_path.set(path)
+
+    def add_program(self):
+        name=normalize(self.program_name.get());path=Path(self.program_path.get().strip(' "'))
+        if not name or len(name)>80 or path.suffix.lower() not in ('.exe','.lnk','.url') or not path.is_file():
+            self.program_status.configure(text='Укажи название и существующий .exe, .lnk или .url.',fg=RED);return
+        # Built-ins are reserved; a custom name should not shadow a real command.
+        if route('открой '+name).action!='unknown_app':
+            self.program_status.configure(text='Это название уже используется встроенной командой.',fg=RED);return
+        self.cfg['custom_apps'][name]=str(path);self.persist();self.refresh_programs()
+        self.program_name.set('');self.program_path.set('');self.program_status.configure(text='Программа добавлена.',fg=GREEN)
+
+    def remove_program(self):
+        sel=self.program_list.curselection()
+        if sel:del self.cfg['custom_apps'][self.program_keys[sel[0]]];self.persist();self.refresh_programs()
+
+    def build_app(self,pg):
+        pg.grid_columnconfigure(0,weight=1)
+        card=self.card(pg);card.grid(row=0,column=0,sticky='ew',pady=(0,12))
+        self.label(card,'Работа в фоне',14,FG,bold=True).pack(anchor='w',padx=15,pady=(13,5))
+        self.auto_var=tk.BooleanVar(value=bool(self.cfg['autostart']))
+        self.check(card,'Запускать при входе в Windows (свёрнутым)',self.auto_var,self.change_autostart).pack(anchor='w',padx=15,pady=7)
+        self.animation_var=tk.BooleanVar(value=bool(self.cfg['animation']))
+        self.check(card,'Анимация цифрового ядра',self.animation_var,self.change_animation).pack(anchor='w',padx=15,pady=7)
+        self.label(card,'Когда окно скрыто или открыт другой раздел, анимация не рисуется.',10,MUTED,wraplength=600).pack(anchor='w',padx=15,pady=(0,12))
+        card=self.card(pg);card.grid(row=1,column=0,sticky='ew',pady=(0,12))
+        self.label(card,'Запуск и файлы',14,FG,bold=True).pack(anchor='w',padx=15,pady=(13,5))
+        self.label(card,'Создай Nox.exe с иконкой. Он запускает установленную программу без консоли.',10,MUTED,wraplength=600,justify='left').pack(anchor='w',padx=15,pady=(0,10))
+        row=tk.Frame(card,bg=PANEL);row.pack(fill='x',padx=15,pady=(0,9))
+        self.exe_button=self.button(row,'Создать Nox.exe',self.make_launcher,True,compact=True);self.exe_button.pack(side='left')
+        self.button(row,'Папка приложения',lambda:self.open_folder(BASE),compact=True).pack(side='left',padx=7)
+        self.button(row,'Папка данных',lambda:self.open_folder(DATA),compact=True).pack(side='left')
+        self.app_status=self.label(card,'',10,MUTED,wraplength=600,justify='left');self.app_status.pack(anchor='w',padx=15,pady=(0,11))
+        self.open_folder=lambda path:self.safe_open_folder(path)
+
+    def safe_open_folder(self,path):
+        try:path.mkdir(parents=True,exist_ok=True);open_path(path)
+        except Exception as e:self.app_status.configure(text=str(e),fg=RED)
+
+    def change_animation(self):
+        self.cfg['animation']=bool(self.animation_var.get());self.persist()
+
+    def change_autostart(self):
+        try:
+            p=Path(os.environ['APPDATA'])/'Microsoft'/'Windows'/'Start Menu'/'Programs'/'Startup'/'Nox-start.cmd'
+            if self.auto_var.get():
+                p.parent.mkdir(parents=True,exist_ok=True)
+                command=f'@echo off\r\nstart "" "{sys.executable}" "{BASE/"nox.py"}" --minimized\r\n'
+                p.write_text(command,encoding='mbcs')
+            else:p.unlink(missing_ok=True)
+            self.cfg['autostart']=bool(self.auto_var.get());self.persist()
+        except Exception as e:
+            self.auto_var.set(bool(self.cfg['autostart']));self.app_status.configure(text=str(e),fg=RED)
+
+    def build_updates(self,pg):
+        pg.grid_columnconfigure(0,weight=1);pg.grid_rowconfigure(1,weight=1)
+        card=self.card(pg);card.grid(row=0,column=0,sticky='ew',pady=(0,12))
+        self.label(card,'Установленная версия',10,MUTED).pack(anchor='w',padx=18,pady=(15,3))
+        self.label(card,'Nox '+updater.current_version(BASE),22,GOLD,bold=True).pack(anchor='w',padx=18,pady=(0,12))
+        self.update_status=self.label(card,'Новые версии скачиваются только по запросу.',11,MUTED,wraplength=600,justify='left')
+        self.update_status.pack(anchor='w',padx=18,pady=(0,10))
+        self.update_check=self.button(card,'Проверить обновления',self.check_update,True);self.update_check.pack(anchor='w',padx=18,pady=(0,16))
+        card=self.card(pg);card.grid(row=1,column=0,sticky='nsew')
+        self.label(card,'Что нового',13,FG,bold=True).pack(anchor='w',padx=18,pady=(15,7))
+        self.update_notes=tk.Text(card,bg=PANEL,fg=FG,font=(FONT,11),wrap='word',relief='flat',bd=0,height=4,highlightthickness=0,state='disabled')
+        self.update_notes.pack(fill='both',expand=True,padx=18,pady=(0,10))
+        self.update_install=self.button(card,'Установить и перезапустить',self.install_update,True)
+        self.update_install.pack(anchor='w',padx=18,pady=(0,14));self.update_install.configure(state='disabled')
+        self.set_update_notes('После проверки здесь появится описание доступной версии.')
+
+    def set_update_notes(self,text):
+        self.update_notes.configure(state='normal');self.update_notes.delete('1.0','end');self.update_notes.insert('1.0',text);self.update_notes.configure(state='disabled')
     def orb_state(self):
         if self.speaker.busy.is_set():return 'speaking'
         if self.listener.calibrating:return 'armed'
@@ -251,40 +768,106 @@ class NoxApp:
         animate=bool(self.cfg.get('animation',True))
         if visible:
             self.orb.draw(self.orb_state(),time.monotonic()-self.anim_origin,self.listener.level,animate=animate)
-        self.root.after(42 if visible and animate else 450,self.animate_orb)
+        self.root.after((42 if self.orb_state() in ('armed','speaking') else 50) if visible and animate else 450,self.animate_orb)
     def clear_log(self):
-        self.logbox.configure(state='normal');self.logbox.delete('1.0','end');self.logbox.configure(state='disabled')
+        self.logbox.configure(state='normal');self.logbox.delete('1.0','end');self.logbox.configure(state='disabled');self.log_entries=0
+
     def log(self,who,text):
-        self.logbox.configure(state='normal');self.logbox.insert('end',who+'\n','you' if who=='Ты' else 'who');self.logbox.insert('end',str(text)+'\n','msg');self.logbox.configure(state='disabled');self.logbox.see('end')
+        system=who=='Система';tag='you' if who=='Ты' else 'system' if system else 'who'
+        self.logbox.configure(state='normal')
+        self.logbox.insert('end',('СИСТЕМА' if system else 'ТЫ' if who=='Ты' else 'НОКС')+'\n',tag)
+        self.logbox.insert('end',str(text)+'\n','sysmsg' if system else 'msg')
+        self.log_entries+=1
+        # Bound retained log text without retaining audio or creating a transcript file.
+        if self.log_entries>250:
+            self.logbox.delete('1.0','51.0');self.log_entries=225
+        self.logbox.configure(state='disabled');self.logbox.see('end')
+
     def reply(self,text,speak=True):
-        self.log('Нокс',text)
-        if speak and self.voice_var.get(): self.speaker.say(text)
+        self.last_reply=str(text);self.log('Нокс',text)
+        if speak and self.voice_var.get():self.speaker.say(str(text))
+
     def persist(self):
         try:save_config(self.cfg)
         except OSError as e:self.log('Система',f'Не удалось сохранить настройки: {e}')
+
     def change_voice(self):self.cfg['voice']=bool(self.voice_var.get());self.persist()
+
     def enable_mic(self):
         if self.mic_on:return
         if self.listener.start():
-            self.mic_on=True;self.mic_ready=False;self.cfg['mic']=True;self.persist();self.mic_button.configure(text='Выключить микрофон');self.status.configure(text='Подключение…')
+            self.mic_on=True;self.mic_ready=False;self.cfg['mic']=True;self.persist()
+            self.mic_button.configure(text='Микрофон: вкл');self.status.configure(text='Подключение…')
         else:self.log('Система','Микрофон ещё отключается. Попробуй через секунду.')
+
     def disable_mic(self):
-        self.listener.stop();self.gate.cancel();self.conversation.clear();self.followup=False;self.mic_on=False;self.mic_ready=False;self.waiting=False;self.cfg['mic']=False;self.persist();self.mic_button.configure(text='Включить микрофон');self.status.configure(text='Микрофон выключен');self.sub.configure(text='Команды доступны с клавиатуры')
+        self.listener.stop();self.gate.cancel();self.conversation.clear();self.clear_clarification()
+        self.followup=False;self.mic_on=False;self.mic_ready=False;self.waiting=False;self.cfg['mic']=False;self.persist()
+        self.mic_button.configure(text='Микрофон: выкл');self.status.configure(text='Микрофон выключен');self.sub.configure(text='Команды доступны с клавиатуры')
+
     def toggle_mic(self):self.disable_mic() if self.mic_on else self.enable_mic()
+
     def arm(self):
         if not self.mic_on:self.enable_mic()
         if self.mic_ready:self.gate.arm();self.listener.arm_command();self.status.configure(text='Слушаю команду');self.sub.configure(text='Скажи команду в течение 12 секунд')
         elif self.mic_on:self.waiting=True
+
     def submit(self):
         text=self.entry.get().strip()
         if text:self.entry.delete(0,'end');self.handle(text)
+
+    def clear_clarification(self):
+        for widget in self.clarify_frame.winfo_children():widget.destroy()
+        self.clarify_frame.grid_remove();self.pending_correction=None
+
+    def cancel_clarification(self):
+        if self.conversation.pending:
+            self.conversation.clear();self.gate.cancel();self.listener.disarm_command()
+            self.followup=False;self.clear_clarification();self.reply('Отменено.',False)
+
+    def clarification_controls(self,intent):
+        a=intent.action;v=intent.value
+        for widget in self.clarify_frame.winfo_children():widget.destroy()
+        actions=[]
+        if a=='ask_confirm_app':
+            actions=[('Да','да',False),('Нет','нет',False)]
+            if self.pending_correction:actions.append(('Запомнить и открыть','да',True))
+        elif a=='ask_scope':actions=[('На компьютере','на компьютере',False),('В интернете','в интернете',False),('На YouTube','на ютубе',False)]
+        elif a=='ask_timer':actions=[('1 мин','одна минута',False),('5 мин','пять минут',False),('10 мин','десять минут',False)]
+        elif a=='ask_app':actions=[('YouTube','ютуб',False),('Браузер','браузер',False),('Блокнот','блокнот',False)]
+        if not actions:self.clarify_frame.grid_remove();return
+        for i,(label,text,remember) in enumerate(actions):
+            self.button(self.clarify_frame,label,lambda t=text,r=remember:self.choose_clarification(t,r),primary=i==0,compact=True).pack(side='left',padx=(0,5))
+        self.clarify_frame.grid()
+
+    def choose_clarification(self,text,remember=False):
+        if not self.conversation.pending or time.monotonic()>=self.conversation.until:
+            self.conversation.clear();self.clear_clarification();return
+        if remember and self.pending_correction and self.conversation.pending.action=='ask_confirm_app':
+            original,target=self.pending_correction
+            # Explicit learning from an accepted suggestion, limited to built-in programs.
+            self.cfg['speech_aliases'][original]=target;self.persist();self.refresh_corrections()
+            self.log('Система',f'Запомнил: «{original}» → {APP_NAMES[target]}.')
+        self.handle(text)
+
     def handle(self,text,alternatives=None,guess=''):
-        self.log('Ты',text); aliases=tuple(self.cfg['custom_apps']);intent=self.conversation.handle(text,aliases)
+        old_correction=self.pending_correction;pending=self.conversation.pending
+        self.clear_clarification()
+        self.log('Ты',text);aliases=tuple(self.cfg['custom_apps'])
+        learned=learned_app(text,self.cfg['speech_aliases'],aliases) if alternatives is not None else None
+        if learned:
+            self.conversation.clear();intent=learned
+        else:intent=self.conversation.handle(text,aliases)
+        if intent.action=='ask_confirm_app' and pending and pending.action=='ask_confirm_app':
+            self.pending_correction=old_correction
         if alternatives is not None and intent.action=='unknown_app':
             proposal=speech_proposal(text,alternatives,guess,aliases)
-            if proposal:intent=self.conversation.propose(proposal)
+            if proposal:
+                intent=self.conversation.propose(proposal);self.pending_correction=(clean_command(text),proposal.value)
+        if intent.action.startswith('ask_'):self.clarification_controls(intent);self.page('home')
         try:self.execute(intent)
         except Exception as e:self.reply(f'Не получилось: {e}',False)
+
     def arm_followup(self):
         if self.closing or not self.followup:return
         if not self.mic_on or self.conversation.pending is None or time.monotonic()>=self.conversation.until:
@@ -296,6 +879,29 @@ class NoxApp:
     def execute(self,intent):
         action,value=intent.action,intent.value
         if action=='greet':self.reply('Привет. Я на связи.')
+        elif action=='repeat_reply':self.reply(self.last_reply or 'Пока ничего не говорил.')
+        elif action=='repeat_app':
+            if self.last_app:self.execute(self.last_app)
+            else:
+                self.conversation.pending=Intent('ask_app');self.conversation.until=time.monotonic()+30
+                self.clarification_controls(self.conversation.pending);self.page('home');self.execute(self.conversation.pending)
+        elif action=='nox_settings':self.settings();self.reply('Открыл настройки Нокса.',False)
+        elif action=='voice_settings':self.voice_settings();self.reply('Выбери голос.',False)
+        elif action=='calculate':
+            ans=f'{value:.10g}'
+            self.reply('Получается '+ans.replace('.',',')+'.')
+        elif action=='bad_calculation':self.reply('Не получилось разобрать пример. Например: сколько будет двенадцать умножить на семнадцать.')
+        elif action=='volume_set':
+            volume_endpoint().SetMasterVolumeLevelScalar(value/100.0,None);self.reply(f'Громкость установлена на {value} процентов.',False)
+        elif action=='volume_delta':
+            endpoint=volume_endpoint();level=max(0,min(100,round(endpoint.GetMasterVolumeLevelScalar()*100)+value))
+            endpoint.SetMasterVolumeLevelScalar(level/100.0,None);self.reply(f'Громкость {level} процентов.',False)
+        elif action=='volume_get':
+            level=round(volume_endpoint().GetMasterVolumeLevelScalar()*100);self.reply(f'Громкость {level} процентов.')
+        elif action=='system_status':
+            import psutil
+            ram=psutil.virtual_memory();cpu=psutil.cpu_percent(interval=None)
+            self.reply(f'Процессор загружен на {round(cpu)} процентов. Оперативная память: {ram.percent:g} процентов, свободно {ram.available/(1024**3):.1f} гигабайта.')
         elif action=='thanks':self.reply('Обращайся.')
         elif action=='status':self.reply('На связи. Чем помочь?')
         elif action=='identity':self.reply('Я Нокс, твой локальный помощник.')
@@ -326,8 +932,9 @@ class NoxApp:
                 if not webbrowser.open('about:blank'): raise RuntimeError('Не удалось открыть браузер. Добавь его ярлык в настройках.')
             elif value=='settings':os.startfile('ms-settings:')
             else:open_path(folder({'downloads':'Downloads','documents':'Documents','desktop':'Desktop'}[value]))
-            self.reply('Открываю.')
-        elif action=='custom_app':open_path(self.cfg['custom_apps'][value]);self.reply('Открываю.')
+            self.last_app=Intent('app',value);self.reply('Открываю '+APP_NAMES.get(value,value)+'.')
+        elif action=='custom_app':
+            open_path(self.cfg['custom_apps'][value]);self.last_app=Intent('custom_app',value);self.reply('Открываю '+value+'.')
         elif action=='unknown_app':self.reply(f'Я услышал «{value}», но не понял, что открыть. Повтори название или добавь программу в настройках.')
         elif action=='media':media(value);self.reply({'volume_up':'Громкость повышена.','volume_down':'Громкость снижена.','mute':'Звук выключен.','unmute':'Звук включен.'}.get(value,'Команда отправлена.'),False)
         elif action=='screenshot':
@@ -339,7 +946,7 @@ class NoxApp:
             else:self.reply('Отменено.',False)
         elif action in ('timer','reminder'):
             seconds,label=(value,'Таймер') if action=='timer' else value
-            self.timer_serial+=1;self.timers[self.timer_serial]=(time.monotonic()+seconds,label);self.reply(f'{label}: через {seconds} секунд.')
+            self.timer_serial+=1;self.timers[self.timer_serial]=(time.monotonic()+seconds,label);self.reply(f'{label}: через {format_duration(seconds)}.')
         elif action=='bad_timer':self.reply('Укажи длительность, например: таймер на пять минут. Максимум — сутки.')
         elif action=='cancel_timers':self.timers.clear();self.reply('Все таймеры отменены.')
         elif action=='list_timers':self.reply(self.timer_text())
@@ -362,7 +969,7 @@ class NoxApp:
         now=time.monotonic()
         for key,(deadline,label) in list(self.timers.items()):
             if now>=deadline:
-                del self.timers[key];self.root.bell();self.reply(f'{label}: время вышло.');self.show();self.root.after(40,lambda label=label:messagebox.showinfo('Нокс',f'{label}: время вышло.',parent=self.root))
+                del self.timers[key];self.root.bell();self.reply(f'{label}: время вышло.');self.show();self.page('home')
         timer_lines=self.timer_text().splitlines();shown=timer_lines[:2]
         if len(timer_lines)>2:shown.append(f'Ещё таймеров: {len(timer_lines)-2}')
         self.timer_label.configure(text='\n'.join(shown))
@@ -377,10 +984,24 @@ class NoxApp:
             self.status.configure(text='Подключение микрофона…');self.sub.configure(text='Загрузка локальной модели')
         else:
             self.status.configure(text='Микрофон выключен');self.sub.configure(text='Команды доступны с клавиатуры')
+        ready=self.mic_ready and self.mic_on
+        self.header_status.configure(text='● Микрофон включён' if ready else '● Подключение…' if self.mic_on else '● Микрофон выключен',
+                                     fg=GREEN if ready else GOLD if self.mic_on else MUTED)
+        self.mic_detail.configure(text=self.status.cget('text'))
+        self.mic_meter['value']=self.listener.level*100 if self.mic_on else 0
+        if self.conversation.pending and now>=self.conversation.until:
+            self.conversation.clear();self.clear_clarification()
+        if now>=self.next_stats and self.root.state()=='normal':
+            self.next_stats=now+4
+            try:
+                import psutil
+                cpu=psutil.cpu_percent(interval=None);ram=psutil.virtual_memory()
+                self.sys_footer.configure(text=f'CPU {cpu:.0f}%   ·   RAM {ram.percent:.0f}%   ·   Локально')
+            except Exception:pass
         self.root.after(300,self.tick)
     def start_search(self,query):
         if self.searching:self.reply('Уже ищу файл.');return
-        self.searching=True;self.reply(f'Ищу «{query}» в документах, загрузках и на рабочем столе.',False)
+        self.searching=True;self.file_query.set(query);self.file_status.configure(text='Ищу файлы…',fg=MUTED);self.page('files');self.reply(f'Ищу «{query}» в документах, загрузках и на рабочем столе.',False)
         def work():
             results=[];visited=0;limited=False;seen=set();needle=normalize(query)
             if needle:
@@ -398,127 +1019,68 @@ class NoxApp:
             self.events.put(('search_result',(query,results,limited)))
         threading.Thread(target=work,daemon=True).start()
     def results(self,query,results,limited):
-        self.searching=False
-        if not results:self.reply('Ничего не нашёл.'+(' Достигнут лимит поиска.' if limited else ''));return
-        self.reply(f'Найдено: {len(results)}.'+(' Показана часть результатов.' if limited else ''),False);self.show()
-        win=self.window('Результаты поиска',680,350);tk.Label(win,text=query,bg=PANEL,fg=FG,font=('Segoe UI Semibold',14)).pack(anchor='w',padx=16,pady=12)
-        lb=tk.Listbox(win,bg=BG,fg=FG,selectbackground='#765d35',font=('Segoe UI',10),relief='flat');lb.pack(fill='both',expand=True,padx=16,pady=4)
-        for p in results:lb.insert('end',p)
-        def reveal():
-            if lb.curselection():
-                try:subprocess.Popen(['explorer.exe','/select,',results[lb.curselection()[0]]],shell=False)
-                except Exception as e:messagebox.showerror('Нокс',str(e),parent=win)
-        self.button(win,'Показать в папке',reveal,True).pack(pady=12)
-    def window(self,title,w,h):
-        win=tk.Toplevel(self.root);win.title(title);win.geometry(f'{w}x{h}');win.configure(bg=PANEL);return win
+        self.searching=False;self.file_results=list(results);self.files_list.delete(0,'end')
+        for p in results:self.files_list.insert('end',p)
+        self.file_status.configure(text=f'Найдено: {len(results)}'+(' (показана часть результатов)' if limited else '') if results else 'Ничего не найдено.'+(' Достигнут лимит поиска.' if limited else ''),fg=MUTED)
+        self.reply(f'Найдено файлов: {len(results)}.' if results else 'Ничего не нашёл.',False)
+        self.show();self.page('files')
+
     def help_window(self):
-        self.show();win=self.window('Команды Нокса',640,465)
-        tk.Label(win,text='Что умеет Нокс',font=('Segoe UI Semibold',19),fg=GOLD,bg=PANEL).pack(anchor='w',padx=22,pady=14)
-        for title,desc in HELP:
-            tk.Label(win,text=title,bg=PANEL,fg=FG,font=('Segoe UI Semibold',11)).pack(anchor='w',padx=22)
-            tk.Label(win,text=desc,bg=PANEL,fg=MUTED,font=('Segoe UI',10),wraplength=580,justify='left').pack(anchor='w',padx=22,pady=(0,8))
+        self.show();self.page('commands')
+
     def settings(self):
-        win=self.window('Настройки Нокса',640,540);tk.Label(win,text='Свои программы и игры',font=('Segoe UI Semibold',17),bg=PANEL,fg=GOLD).pack(anchor='w',padx=18,pady=(16,8))
-        tk.Label(win,text='Привяжи фразу к .exe, .lnk или .url. Например: «Открой ведьмака».',fg=MUTED,bg=PANEL,wraplength=570,justify='left').pack(anchor='w',padx=18)
-        lb=tk.Listbox(win,bg=BG,fg=FG,relief='flat',font=('Segoe UI',10),selectbackground='#765d35');lb.pack(fill='both',expand=True,padx=18,pady=10)
-        def refresh():
-            lb.delete(0,'end')
-            for k,v in self.cfg['custom_apps'].items():lb.insert('end',f'{k}  →  {v}')
-        def add():
-            name=simpledialog.askstring('Команда','Название программы или игры (например: ведьмака):',parent=win)
-            if not name or not normalize(name):return
-            name=normalize(name)
-            path=filedialog.askopenfilename(parent=win,title='Выбери программу или ярлык',filetypes=[('Программы и ярлыки','*.exe *.lnk *.url'),('Все файлы','*.*')])
-            if not path:return
-            if Path(path).suffix.lower() not in ('.exe','.lnk','.url'):messagebox.showerror('Нокс','Выбери .exe, .lnk или .url.',parent=win);return
-            self.cfg['custom_apps'][name]=path;self.persist();refresh()
-        def remove():
-            if lb.curselection():del self.cfg['custom_apps'][list(self.cfg['custom_apps'])[lb.curselection()[0]]];self.persist();refresh()
-        row=tk.Frame(win,bg=PANEL);row.pack(fill='x',padx=18);self.button(row,'Добавить',add,True).pack(side='left');self.button(row,'Удалить',remove).pack(side='left',padx=8)
-        auto=tk.BooleanVar(value=bool(self.cfg['autostart']))
-        def start_setting():
-            try:
-                p=Path(os.environ['APPDATA'])/'Microsoft'/'Windows'/'Start Menu'/'Programs'/'Startup'/'Nox-start.cmd'
-                if auto.get():
-                    p.parent.mkdir(parents=True,exist_ok=True)
-                    # Start using the current path. Moving the folder requires re-enabling startup.
-                    command=f'@echo off\r\nstart "" "{sys.executable}" "{BASE/"nox.py"}" --minimized\r\n'
-                    p.write_text(command,encoding='mbcs')
-                else:p.unlink(missing_ok=True)
-                self.cfg['autostart']=bool(auto.get());self.persist()
-            except Exception as e:auto.set(bool(self.cfg['autostart']));messagebox.showerror('Нокс',str(e),parent=win)
-        tk.Checkbutton(win,text='Запускать Нокса при входе в Windows (свёрнутым)',variable=auto,command=start_setting,bg=PANEL,fg=FG,activebackground=PANEL,activeforeground=FG,selectcolor=BG,font=('Segoe UI',10)).pack(anchor='w',padx=15,pady=14)
-        animation=tk.BooleanVar(value=bool(self.cfg.get('animation',True)))
-        def animation_setting():self.cfg['animation']=bool(animation.get());self.persist()
-        tk.Checkbutton(win,text='Анимация цифрового ядра',variable=animation,command=animation_setting,bg=PANEL,fg=FG,activebackground=PANEL,activeforeground=FG,selectcolor=BG,font=('Segoe UI',10)).pack(anchor='w',padx=15,pady=(0,8))
-        tools=tk.Frame(win,bg=PANEL);tools.pack(fill='x',padx=18,pady=(0,8))
-        def train():
-            win.destroy();self.gate.cancel();self.listener.request_calibration();self.log('Система','Обучение имени. Скажи «Нокс» три раза, каждый раз дожидаясь сообщения о принятом образце.');
-            if not self.mic_on:self.enable_mic()
-        self.button(tools,'Обучить имя «Нокс»',train,True).pack(side='left')
-        self.button(tools,'Голос Нокса',self.voice_settings).pack(side='left',padx=8)
-        self.button(win,'Открыть папку данных',lambda:open_path(DATA)).pack(anchor='w',padx=18,pady=(0,12));refresh()
+        self.show();self.page('settings')
+
     def voice_settings(self):
-        win=self.window('Голос Нокса',550,330)
-        tk.Label(win,text='Голос Нокса',bg=PANEL,fg=GOLD,font=('Segoe UI Semibold',19)).pack(anchor='w',padx=22,pady=(20,6))
-        tk.Label(win,text='Русский нейроголос Piper. Загружается только выбранная модель; затем голос работает без интернета.',bg=PANEL,fg=MUTED,wraplength=500,justify='left').pack(anchor='w',padx=22,pady=(0,12))
-        options={entry[0]:key for key,entry in voices.VOICES.items()}
-        selected=tk.StringVar(value=voices.VOICES[self.cfg['voice_id']][0])
-        combo=ttk.Combobox(win,state='readonly',values=list(options),textvariable=selected,font=('Segoe UI',11))
-        combo.pack(fill='x',padx=22,ipady=5)
-        status=tk.Label(win,bg=PANEL,fg=MUTED,wraplength=500,justify='left')
-        status.pack(anchor='w',padx=22,pady=10)
-        def voice_id():return options[selected.get()]
-        def refresh(*_):
-            if not win.winfo_exists():return
-            v=voice_id()
-            status.configure(text=('Выбран сейчас. ' if self.cfg['voice_id']==v else '')+('Уже загружен.' if voices.installed(v) else 'Потребуется загрузка около 63 МБ.'))
-        self.voice_refresh=refresh
-        combo.bind('<<ComboboxSelected>>',refresh);refresh()
-        row=tk.Frame(win,bg=PANEL);row.pack(fill='x',padx=22,pady=6)
-        self.button(row,'Послушать образец',lambda:webbrowser.open(voices.sample_url(voice_id()))).pack(side='left')
-        def choose():
-            v=voice_id()
-            if self.voice_downloading:self.log('Система','Уже загружаю другой голос.');return
-            if voices.installed(v):self.activate_voice(v);refresh();return
-            if not messagebox.askyesno('Загрузка голоса',f'Загрузить голос «{voices.VOICES[v][0]}» (около 63 МБ)?',parent=win):return
-            self.voice_downloading=True;status.configure(text='Загрузка… Подожди сообщения в диалоге.')
-            self.log('Система','Загружаю голос: '+voices.VOICES[v][0])
-            def work():
-                last=[0]
-                def progress(done,total):
-                    step=done//5_000_000
-                    if step!=last[0]:last[0]=step;self.events.put(('voice_progress',(done,total)))
-                try:voices.install_voice(v,progress);self.events.put(('voice_downloaded',v))
-                except Exception as e:self.events.put(('voice_download_error',str(e)))
-            threading.Thread(target=work,daemon=True,name='voice-download').start()
-        self.button(row,'Использовать',choose,True).pack(side='left',padx=8)
-        self.button(win,'Проверить текущий голос',lambda:self.speaker.say('Я Нокс. Все системы в норме. Чем могу помочь?')).pack(anchor='w',padx=22,pady=(8,0))
+        self.settings();self.settings_tab('voice')
+
     def activate_voice(self,voice_id):
         self.cfg['voice_id']=voice_id;self.speaker.select(voice_id)
-        self.voice_var.set(True);self.change_voice()
+        self.voice_var.set(True);self.change_voice();self.refresh_voice()
         self.reply('Я Нокс. Все системы в норме. Чем могу помочь?')
+
     def check_update(self):
-        if self.updating:
-            self.log('Система','Проверка или загрузка обновления уже идёт.');return
-        self.updating=True;self.log('Система','Проверяю обновления на GitHub…')
+        self.page('updates')
+        if self.updating:return
+        self.updating=True;self.update_offer_data=None
+        self.update_status.configure(text='Проверяю GitHub…',fg=MUTED)
+        self.update_check.configure(state='disabled');self.update_install.configure(state='disabled')
         def work():
             try:self.events.put(('update_offer',updater.check(BASE)))
             except Exception as e:self.events.put(('update_error',str(e)))
         threading.Thread(target=work,daemon=True,name='update-check').start()
+
     def offer_update(self,offer):
+        self.updating=False;self.update_check.configure(state='normal');self.update_offer_data=offer
         if offer is None:
-            self.updating=False;self.log('Система','Установлена последняя версия Нокса.');self.show()
-            messagebox.showinfo('Обновления','Установлена последняя версия.',parent=self.root);return
-        self.show()
-        notes=offer[2]['notes'];version=offer[2]['version']
-        if not messagebox.askyesno('Обновление Нокса',f'Доступна версия {version}.\n\n{notes}\n\nСкачать и перезапустить Нокса? Активные таймеры будут остановлены, настройки сохранятся.',parent=self.root):
-            self.updating=False;return
-        self.log('Система','Загружаю и проверяю файлы обновления…')
+            self.update_status.configure(text='Установлена последняя версия.',fg=GREEN)
+            self.set_update_notes('Новых обновлений пока нет.');return
+        version=offer[2]['version'];notes=offer[2]['notes']
+        self.update_status.configure(text=f'Доступен Nox {version}',fg=GOLD)
+        self.set_update_notes(notes+'\n\nПри перезапуске активные таймеры остановятся. Настройки, голос и модели сохранятся.')
+        self.update_install.configure(state='normal')
+
+    def install_update(self):
+        offer=self.update_offer_data
+        if self.updating or offer is None:return
+        if self.voice_downloading:
+            self.update_status.configure(text='Дождись завершения загрузки голоса.',fg=GOLD);return
+        self.updating=True;self.update_check.configure(state='disabled');self.update_install.configure(state='disabled')
+        self.update_status.configure(text='Загружаю и проверяю файлы…',fg=MUTED)
         def work():
             try:self.events.put(('update_staged',updater.stage(BASE,offer)))
             except Exception as e:self.events.put(('update_error',str(e)))
         threading.Thread(target=work,daemon=True,name='update-download').start()
+
+    def make_launcher(self):
+        if self.launcher_building:return
+        self.launcher_building=True;self.exe_button.configure(state='disabled')
+        self.app_status.configure(text='Создаю Nox.exe…',fg=MUTED)
+        def work():
+            try:self.events.put(('launcher_ready',str(build_windows_launcher(BASE))))
+            except Exception as e:self.events.put(('launcher_error',str(e)))
+        threading.Thread(target=work,daemon=True,name='launcher-build').start()
+
     def setup_tray(self):
         if os.name!='nt':return
         def run():
@@ -556,11 +1118,11 @@ class NoxApp:
                 elif k=='acoustic_wake':
                     self.gate.arm();self.status.configure(text='Слушаю команду');self.root.bell()
                 elif k=='calibration_step':
-                    self.log('Система',f'Принято {payload}/3. '+('Повтори «Нокс».' if payload<3 else 'Сравниваю образцы…'))
-                elif k=='calibration_retry':self.log('Система',payload)
-                elif k=='calibration_failed':self.log('Система',payload)
+                    self.calibration_text.configure(text=f'Принято {payload}/3. '+('Повтори «Нокс».' if payload<3 else 'Сравниваю образцы…'));self.log('Система',f'Принято {payload}/3. '+('Повтори «Нокс».' if payload<3 else 'Сравниваю образцы…'))
+                elif k=='calibration_retry':self.calibration_text.configure(text=payload,fg=GOLD);self.log('Система',payload)
+                elif k=='calibration_failed':self.calibration_text.configure(text=payload,fg=RED);self.log('Система',payload)
                 elif k=='calibration_done':
-                    self.cfg['wake_profile']=payload;self.persist();self.log('Система','Имя обучено. Скажи «Нокс», дождись сигнала, затем произнеси команду.');self.root.bell()
+                    self.cfg['wake_profile']=payload;self.persist();self.calibration_text.configure(text='Имя обучено.',fg=GREEN);self.log('Система','Имя обучено. Скажи «Нокс», дождись сигнала, затем произнеси команду.');self.root.bell()
                 elif k=='heard':
                     if self.speaker.busy.is_set() or self.listener.calibrating:continue
                     text,alternatives,guess=payload
@@ -570,24 +1132,38 @@ class NoxApp:
                 elif k=='mic_error':self.log('Система','Микрофон: '+payload);self.disable_mic()
                 elif k=='mic_stopped':self.disable_mic()
             elif k=='voice_progress':
-                done,total=v;self.log('Система',f'Голос: загружено {done//1_000_000} МБ'+(f' из {total//1_000_000} МБ' if total else ''))
+                done,total=v
+                self.voice_progress['value']=min(99,100*done/(total or 64_000_000))
+                self.voice_dl_text.configure(text=f'Загружено {done//1_000_000} МБ',fg=MUTED)
+                self.footer_task.configure(text='Загрузка голоса…')
             elif k=='voice_downloaded':
-                self.voice_downloading=False;self.activate_voice(v)
-                if self.voice_refresh:self.voice_refresh()
+                self.voice_downloading=False;self.voice_progress['value']=100
+                self.voice_dl_text.configure(text='Голос установлен.',fg=GREEN);self.footer_task.configure(text='')
+                self.activate_voice(v);self.refresh_voice()
             elif k=='voice_download_error':
-                self.voice_downloading=False;self.log('Система','Голос не загружен: '+v);self.show()
-                if self.voice_refresh:self.voice_refresh()
+                self.voice_downloading=False;self.voice_progress['value']=0
+                self.voice_dl_text.configure(text='Не удалось загрузить: '+v,fg=RED);self.footer_task.configure(text='')
+                self.log('Система','Голос не загружен: '+v);self.refresh_voice()
             elif k=='voice_ready':self.log('Система','Голос: '+v)
             elif k=='voice_error':self.log('Система',v);self.voice_var.set(False);self.change_voice()
             elif k=='search_result':self.results(*v)
             elif k=='update_offer':self.offer_update(v)
             elif k=='update_error':
-                self.updating=False;self.log('Система','Обновление не удалось: '+v);self.show()
-                messagebox.showerror('Обновления','Не удалось получить обновление. Нокс остаётся установленным.\n'+v,parent=self.root)
+                self.updating=False;self.update_check.configure(state='normal')
+                self.update_status.configure(text='Не удалось получить обновление: '+v,fg=RED)
+                self.log('Система','Обновление не удалось: '+v)
             elif k=='update_staged':
                 try:updater.launch(BASE,v,os.getpid())
-                except Exception as e:self.updating=False;messagebox.showerror('Обновления',str(e),parent=self.root)
+                except Exception as e:
+                    self.updating=False;self.update_check.configure(state='normal');self.update_status.configure(text=str(e),fg=RED)
                 else:self.quit();return
+            elif k=='launcher_ready':
+                self.launcher_building=False;self.exe_button.configure(state='normal')
+                self.app_status.configure(text='Готово: Nox.exe находится в папке приложения.',fg=GREEN)
+                self.log('Система','Nox.exe создан.')
+            elif k=='launcher_error':
+                self.launcher_building=False;self.exe_button.configure(state='normal')
+                self.app_status.configure(text=v,fg=RED)
             elif k=='show':self.show()
             elif k=='toggle_mic':self.toggle_mic()
             elif k=='exit':self.quit();return
