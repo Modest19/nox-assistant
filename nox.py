@@ -101,21 +101,98 @@ def set_windows_app_identity():
         fn('Nox.DesktopAssistant')
     except (AttributeError,OSError):pass
 
+def nox_ico_bytes():
+    """Traditional 32-bit DIB ICO, including AND masks for older Tk/Win32 loaders."""
+    import struct
+    sizes=(16,20,24,32,40,48,64,128,256)
+    headers=[];frames=[];offset=6+16*len(sizes)
+    for size in sizes:
+        image=nox_icon_image(size)
+        # ICO stores the DIB bottom-up and appends a 1-bit AND mask.
+        from PIL import Image
+        rgba=image.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+        bgra=rgba.tobytes('raw','BGRA')
+        stride=((size+31)//32)*4;mask=bytearray(stride*size)
+        alpha=rgba.getchannel('A').tobytes()
+        for row in range(size):
+            for col in range(size):
+                if alpha[row*size+col]==0:mask[row*stride+col//8]|=128>>(col%8)
+        dib=struct.pack('<IiiHHIIiiII',40,size,size*2,1,32,0,len(bgra),0,0,0,0)+bgra+mask
+        dim=size if size<256 else 0
+        headers.append(struct.pack('<BBBBHHII',dim,dim,0,0,1,32,len(dib),offset))
+        frames.append(dib);offset+=len(dib)
+    return struct.pack('<HHH',0,1,len(sizes))+b''.join(headers)+b''.join(frames)
+
+def write_nox_icon():
+    DATA.mkdir(parents=True,exist_ok=True)
+    path=DATA/'nox.ico';data=nox_ico_bytes()
+    if not path.is_file() or path.read_bytes()!=data:
+        temporary=DATA/'nox.ico.tmp';temporary.write_bytes(data);os.replace(temporary,path)
+    return path
+
+def apply_windows_window_icons(root,path):
+    """Apply WM_SETICON to Tk's actual outer HWND, not the inner Tk client."""
+    if os.name!='nt':return False
+    try:
+        from ctypes import wintypes
+        user=ctypes.WinDLL('user32',use_last_error=True)
+        ancestor=user.GetAncestor;ancestor.argtypes=[wintypes.HWND,wintypes.UINT];ancestor.restype=wintypes.HWND
+        load=user.LoadImageW;load.argtypes=[wintypes.HINSTANCE,wintypes.LPCWSTR,wintypes.UINT,ctypes.c_int,ctypes.c_int,wintypes.UINT];load.restype=wintypes.HANDLE
+        send=user.SendMessageW;send.argtypes=[wintypes.HWND,wintypes.UINT,ctypes.c_size_t,ctypes.c_ssize_t];send.restype=ctypes.c_ssize_t
+        metrics=user.GetSystemMetrics;metrics.argtypes=[ctypes.c_int];metrics.restype=ctypes.c_int
+        outer=ancestor(root.winfo_id(),2) or root.winfo_id()
+        handles=getattr(root,'_nox_native_icons',None)
+        if not handles:
+            handles={}
+            for kind,x,y in ((0,49,50),(1,11,12)):
+                handle=load(None,str(path),1,max(16,metrics(x)),max(16,metrics(y)),0x10)
+                if handle:handles[kind]=handle
+            root._nox_native_icons=handles
+        for kind,handle in handles.items():send(outer,0x0080,kind,handle)
+        return bool(handles) and all(send(outer,0x007f,k,0)==v for k,v in handles.items())
+    except (AttributeError,OSError,tk.TclError):return False
+
 def set_nox_window_icon(root):
     from PIL import ImageTk
     root._nox_icons=[ImageTk.PhotoImage(nox_icon_image(size),master=root) for size in (16,24,32,48,64)]
+    root.iconphoto(False,*root._nox_icons)
     root.iconphoto(True,*root._nox_icons)
     if os.name=='nt':
         try:
-            DATA.mkdir(parents=True,exist_ok=True)
-            path=DATA/'nox.ico'
-            image=nox_icon_image(256)
-            stream=io.BytesIO();image.save(stream,format='ICO',sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])
-            data=stream.getvalue()
-            if not path.is_file() or path.read_bytes()!=data:
-                temporary=DATA/'nox.ico.tmp';temporary.write_bytes(data);os.replace(temporary,path)
-            root.iconbitmap(default=str(path))
+            path=write_nox_icon()
+            try:root.iconbitmap(default=str(path));root.iconbitmap(str(path))
+            except tk.TclError:pass
+            def apply(event=None):
+                if event is not None and event.widget is not root:return
+                if root.winfo_exists():apply_windows_window_icons(root,path)
+            root.bind('<Map>',apply,add='+')
+            root.after(200,apply)
         except (OSError,tk.TclError):pass
+
+def make_desktop_shortcut(base):
+    """User-requested shortcut with Nox's own icon, without changing old pinned icons."""
+    if os.name!='nt':raise RuntimeError('Ярлык доступен только на Windows.')
+    from win32com.client import Dispatch
+    icon=write_nox_icon();desktop=folder('Desktop')
+    desktop.mkdir(parents=True,exist_ok=True)
+    launcher=base/'Nox.exe'
+    target=launcher if launcher.is_file() else base/'.venv'/'Scripts'/'pythonw.exe'
+    if not target.is_file():raise RuntimeError('Не найден установленный Nox.')
+    shell=Dispatch('WScript.Shell')
+    path=desktop/'Nox.lnk'
+    if path.exists():
+        existing=shell.CreateShortcut(str(path))
+        if str(existing.TargetPath).casefold() not in (str(launcher).casefold(),str(base/'.venv'/'Scripts'/'pythonw.exe').casefold()):
+            path=desktop/'Nox (локальный).lnk'
+            if path.exists():
+                raise RuntimeError('На рабочем столе уже есть ярлыки Nox. Переименуй старый ярлык и повтори.')
+    link=shell.CreateShortcut(str(path))
+    link.TargetPath=str(target)
+    link.Arguments='' if target==launcher else '"'+str(base/'nox.py')+'"'
+    link.WorkingDirectory=str(base);link.IconLocation=str(icon)+',0';link.Description='Nox — локальный помощник'
+    link.Save()
+    return path
+
 
 def launcher_icon(stub):
     """Replace the bundled launcher's icon resources in place, leaving its code intact."""
@@ -858,7 +935,7 @@ class NoxApp:
         self.brain_api_status=self.label(card,'Проверка Ollama…',10,MUTED,wraplength=self.px(570),justify='left')
         self.brain_api_status.pack(anchor='w',padx=self.px(15),pady=self.px((0,7)))
         row=tk.Frame(card,bg=PANEL);row.pack(fill='x',padx=self.px(15),pady=self.px((0,7)))
-        self.button(row,'Установить Ollama',lambda:webbrowser.open('https://ollama.com/download/windows'),compact=True).pack(side='left')
+        self.button(row,'Скачать Ollama',self.open_ollama_installer,compact=True).pack(side='left')
         self.brain_check_button=self.button(row,'Проверить',self.check_brain,compact=True);self.brain_check_button.pack(side='left',padx=self.px(7))
         self.brain_pull_button=self.button(row,'Скачать и включить',self.download_brain_model,True,compact=True);self.brain_pull_button.pack(side='left')
         self.brain_progress=ttk.Progressbar(card,style='Nox.Horizontal.TProgressbar',mode='determinate',maximum=100)
@@ -871,7 +948,15 @@ class NoxApp:
     def brain_model_label(key):
         name,size=BRAIN_MODELS[key];return f'{name} · {size}'
 
+    def open_ollama_installer(self):
+        webbrowser.open('https://ollama.com/download/windows')
+        self.brain_download_status.configure(text='Установи OllamaSetup.exe, запусти Ollama и нажми «Проверить».',fg=GOLD)
+
     def change_brain_enabled(self):
+        if self.brain_var.get() and self.cfg['brain_model'] not in self.brain_models and not self.cfg['brain_enabled']:
+            self.brain_var.set(False)
+            self.brain_download_status.configure(text='Сначала установи Ollama и скачай выбранную модель.',fg=GOLD)
+            self.check_brain();return
         self.cfg['brain_enabled']=bool(self.brain_var.get());self.persist()
         if not self.cfg['brain_enabled']:
             self.cancel_brain(silent=True);self.brain_history.clear()
@@ -910,7 +995,7 @@ class NoxApp:
             self.brain_pull_button.configure(text='Модель установлена' if installed else 'Скачать и включить',state='disabled' if installed or not self.brain_reachable else 'normal')
         if self.brain_check_call:return
         if not self.brain_reachable:
-            self.brain_api_status.configure(text='Ollama недоступна. Установи или запусти её и нажми «Проверить».',fg=MUTED)
+            self.brain_api_status.configure(text='Ollama не запущена. Сначала скачай и установи OllamaSetup.exe; затем нажми «Проверить».',fg=MUTED)
         elif installed:
             self.brain_api_status.configure(text='● Модель готова · ИИ '+('включён' if self.cfg['brain_enabled'] else 'выключен'),fg=GREEN)
         else:
@@ -1141,8 +1226,24 @@ class NoxApp:
         self.exe_button=self.button(row,'Создать Nox.exe',self.make_launcher,True,compact=True);self.exe_button.pack(side='left')
         self.button(row,'Папка приложения',lambda:self.open_folder(BASE),compact=True).pack(side='left',padx=self.px(7))
         self.button(row,'Папка данных',lambda:self.open_folder(DATA),compact=True).pack(side='left')
+        row2=tk.Frame(card,bg=PANEL);row2.pack(fill='x',padx=self.px(15),pady=self.px((0,7)))
+        self.button(row2,'Создать ярлык',self.make_shortcut,compact=True).pack(side='left')
+        self.button(row2,'Обновить значок окна',self.refresh_window_icon,compact=True).pack(side='left',padx=self.px(7))
         self.app_status=self.label(card,'',10,MUTED,wraplength=self.px(600),justify='left');self.app_status.pack(anchor='w',padx=self.px(15),pady=self.px((0,11)))
         self.open_folder=lambda path:self.safe_open_folder(path)
+
+    def make_shortcut(self):
+        try:
+            path=make_desktop_shortcut(BASE)
+            self.app_status.configure(text=f'Ярлык «{path.stem}» создан на рабочем столе. Его можно закрепить на панели задач.',fg=GREEN)
+        except Exception as e:self.app_status.configure(text=str(e),fg=RED)
+
+    def refresh_window_icon(self):
+        try:
+            path=write_nox_icon()
+            ok=apply_windows_window_icons(self.root,path)
+            self.app_status.configure(text='Значок окна обновлён.' if ok else 'Windows не подтвердила смену значка. Перезапусти Нокс или создай новый ярлык.',fg=GREEN if ok else GOLD)
+        except Exception as e:self.app_status.configure(text=str(e),fg=RED)
 
     def safe_open_folder(self,path):
         try:path.mkdir(parents=True,exist_ok=True);open_path(path)

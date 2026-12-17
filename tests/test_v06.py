@@ -80,4 +80,37 @@ class BrainTests(unittest.TestCase):
         with Image.open(buf) as ico:
             self.assertTrue({(16,16),(32,32),(48,48),(256,256)}.issubset(ico.ico.sizes()))
 
+    def test_native_ico_dib(self):
+        from nox import nox_ico_bytes,nox_icon_image
+        from PIL import Image
+        import io,struct
+        b=nox_ico_bytes()
+        count=struct.unpack_from('<H',b,4)[0]
+        self.assertEqual(count,9)
+        for i in range(count):
+            off=struct.unpack_from('<I',b,6+i*16+12)[0]
+            self.assertEqual(struct.unpack_from('<I',b,off)[0],40)
+        with Image.open(io.BytesIO(b)) as ico:
+            for size in ico.ico.sizes():
+                frame=ico.ico.getimage(size)
+                self.assertEqual(frame.tobytes(),nox_icon_image(size[0]).tobytes())
+
+    def test_outer_window_receives_small_and_large_icons(self):
+        import nox
+        from unittest.mock import Mock,patch
+        user=Mock()
+        user.GetAncestor.return_value=999
+        user.GetSystemMetrics.side_effect=lambda n:16 if n in (49,50) else 32
+        user.LoadImageW.side_effect=[111,222]
+        sent={}
+        def send(hwnd,message,kind,arg):
+            self.assertEqual(hwnd,999)
+            if message==0x80:sent[kind]=arg;return 0
+            return sent.get(kind,0)
+        user.SendMessageW.side_effect=send
+        root=Mock(spec=['winfo_id']);root.winfo_id.return_value=123
+        with patch.object(nox.os,'name','nt'),patch.object(nox.ctypes,'WinDLL',return_value=user,create=True):
+            self.assertTrue(nox.apply_windows_window_icons(root,'C:/Nox/nox.ico'))
+        self.assertEqual(sent,{0:111,1:222})
+
 if __name__=='__main__':unittest.main()
