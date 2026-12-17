@@ -125,6 +125,90 @@ def launcher_icon(stub):
     struct.pack_into('<I',data,pe+24+64,0)
     return bytes(data)
 
+# Exact unmodified distlib LICENSE.txt (from pip's vendored distlib).
+# Compressed fallback for pip versions that omit the bundled license from package data.
+_DISTLIB_LICENSE = (
+    b"eNrdW1tz4siSfq9fUcFL23Fk2ga7ZzwnNjbUINuKYwMrQffpfRNQNjotJI4kzDC/fr/M0t1goGdnJnZ5wNYlr1WV+WVWYb"
+    b"blg+2Oh843ObyT4wdLusO78VfTscR/7P0IMdqmiyiUGy+Rs1h5qZpLP5TpQknlxcFWXt3eXiZyupX3a38eyVcvlE6UJOul"
+    b"9FLppv5skfrhi3jyQLL0Uj+ZLWRPhWmMN856X21DJkrJRZqufvn4cbPZtGcbvx0G57mUgcJ3HHjhPBHQwZPJejZTSRLFMn"
+    b"rGJZ68rL0XJWdeEEA583OvLTNlYkj0w0RqGz4kYhX74cxfeYH01rgVG9IL8Hf9spB+ComzYD1XiVx64VbOIijpT9epH4HF"
+    b"cxwtZUSqJG0h7JDsvjEyOfSqH64hfeEnchPF3yVclnkObiA7elG8imKPuMnnKBYD/heaOCqBJ+EVO/RTH3dfocFZb+DscE"
+    b"0Y++1YJWkUtl+99jo5F/CSwzcM+cWPX/zQ9+QGWoJOwf5AeQnUStSriiEL3wmbA9dBKZFEz+nGi5U26cnbys7l5WVuFnzO"
+    b"qmeGzCJwnYNTEK2WGEGZKm8pl9ErBKSR+KyGKxW2Z/BTGpGJSybWtzMej940YTIMEQQOZ2k0VXGmjUy8pRJbOMOoiC1ICk"
+    b"my77/4Kazp0Xxkc87CaCP/O1opUXHzG/f9hhdIv3MtHaZeVSVJN/OGuIvW4VwP1dnIvXvDaMXvt6P45eMqef54zquDLFZz"
+    b"zCgRRuHFKo6eMaXwihf6v2le+fpJVmrmP/s0YbdkT7TJ/XOBEaNXMBqpwnSepWvYOYqheJxuoTbZWJtKPi+JFZwQYW6/yK"
+    b"Vaao8KNsy9w9CaQZCbmM0IEGEseWDcaB3PlDxrmAg5YEmPyEyescSwStJXzz5N2Sgkhz74mIWxNsrAWCWpIbF4ZBilWGSB"
+    b"kWkgCg0W3qvCkySSUwWm96PHC4zNCmZNA/V3HpfUw794HGB0EVGWXuz/phJW5BX/R+ukMAhmSnwcfSnzT1/FPs0a+nzDzM"
+    b"rvDzehyi9IspA7PrzmD3xKlf9Tnl2day0u27ftS1gQr+VVu1MnQNy4uqDggf8R/or7WxjGz9vdnPKGaKsMiIxob4kWAeIt"
+    b"7ae6LM2CP7Sw8/tV2jBi0k77skFasqqSVlZ5TopX21f7Sa92Sd1SjOucZ6KvaqKhyt9ynlV6TGb5Vusa8TGkubMgtkF79b"
+    b"ec32HaTkPlktcxcjv7aTuHaLsN2s7RtJ2GvZ3qMB2krevcOUHnTkPnTlXn7vu03Yafa7Sdi4zBHtqGvd2avYdo6/Z2a/Ye"
+    b"ou02aE/R+bpB2y1prw/4qn3ToL0uaW/ep71u+LnmqwNyrxt+vq7SHpLb8PN11c8HabsN2oqfPx2ivW7Qdo+mvWn4qmbvId"
+    b"qGr26qtD8doq376qbqq58P0XYbtJ2jaT817K3pfIi2Ye+nk2jr9n6q2nt7iLbboO2cQHvdoO2eQHvToC3X4NXle7TdRgY+"
+    b"xVfdRh6s8jqkc7eRfqu8jqBtyL06RW5tfOu0h3zVaeh8HC2QfZQCkarkFyEA1xqoU84jlYQfUqBoj6pPlG4b9YGqHoBbXQ"
+    b"sCYmdQGiWCilkbwqNgBBBcQdqBPwOCVomBFwP/u8rfMmSgUrmN1iVTxVw8gOY5ygKg1axMkxufilOo430nwSCK5WyBghfo"
+    b"iQC6zBC6lOOFZtKwJ1eCOCgqcVcozflJSlXrcuqHRfVDwpgHV7kyLw21G/ykLCbZ8NwcDdR1YQz3wXlA4kB20pyhXpyT2h"
+    b"Dl+FA7nksXZVuA6trIQCPYUn1Q19pgLaZq5q0TUjrJzUDJQNXObBHhmorGwNvIWUCvke8rAkWONw25iDZU/BqF7A8J0W1h"
+    b"ArFLo2DOb5a32WDWj9lAxxYp6Yelii32VjHwQowxKt+JG9/j/gEGLvHnqFSiYI1qjvyzWUS67KEWQeFJLrY/JGLuxyj4aN"
+    b"zBhgcMvBJV1mz54EGe+NyWY8t5cqU56MvecNC3x/Zw4Mq7oSPNXs9yXXtwL3ExHD9YzlfbteSEb42+jR+Gg3daPkd9hNB8"
+    b"ih4SBE8GfZOUkI92zxpA4BfLcem6Iy5O+AhxBduokZLzMe8dy3qyBmMai6lKN1Qv7qjbZVm3i7MW1n7r3CiaGHY491/9Od"
+    b"XTUSyH1br8rPWoJ5hqnUuPu0s0jUApeGJvfIzCmu+lpFexNCCENWhxt0ovRuKOZeXFW90DIS40h70kiWY+1//zaLamBgpL"
+    b"x2B22tJdT/+Fwc8nUKriZcKqzyLonZY9G3JLthrMl1gp4mNwnKOmz3QrXmIvTIuXUGFjhYXq11kAA16VIeNo6wXp9uIZxA"
+    b"ZNxGB+saF5mi+ylPpmqziar2dYil7oBdvf8CZiJgStVJxb9RGGIoStAm8rV+spyKnwX4HW4z4RCm9uZvFkTwxRhjs9KFXX"
+    b"FkPpBVCWXAh/0iKqsMmCoiGgGwaSWi3F2uYlCyd82OEdFqafYRlnkWMWrbax/7JIDeG3VduQrV5+R57NzrPeEMF1/u7y9z"
+    b"V/3/D3J/7+ib9/5u9bg1OP2D8p/875wSEhCbf94lc1b3ErJlaph1jMvdWGK8ReV+TOnlP7NR9wzKdum9pb3KJ9JQcUcyF7"
+    b"n4JoY3yKKD/lEI8FxGMwyzpNKu+h0tCQMmDDbc1YRc96ODc87bLIxS2apgjv1fMDL0s+WcZABM6HkyewH3JHLhSFznpaS4"
+    b"+Gk/lnXdp8hiTr2SLjL6exr56zTtE274HlCXPpzVmyNgRuum7zuvGTPL/mjq/qWehBD0LZMl1puy0BN/lJWwOMJ/MflisH"
+    b"Q+lYI8dyEadMHYsRfREaHXMwti3XkNY/6THdFvbT6NG2+mDw+Rve4Y689U8Tdy1Dfp6MwW2M8Pdka1ZGXQ5Cvujbbu/RtD"
+    b"kBfGtIrghmzk+W03vAhfnZfrTpliPv7PEAughOF2AwMp2x3Zs8mo4cTZzREFEXT8YP5ph3CiZ0fZflDvnVfnwkDYU9uHOQ"
+    b"UyxmMX6wnT4zgj72/cPYhY9vtI/dB1OTyM8W7DI/P1pyPMwDPMsiFpyrSJjjluIKHe1Bz+6TjcBQ7sjq2fQPniH7udZ/Tf"
+    b"AEd2TffDLvLXb+4xDeNl1hwj/u5HHMvhj27btvUNqQcOHYseFtvtqbKg2Rye9bjv0FDv5ikU8ca3iHMf1iDaR9J83+F9D1"
+    b"850VONC1M29n78IZn/K89iZEbfyAtyQi2iHJ+sJIAUgjKcLjiuYeJilu+V4gprHyMOcRxSiv7EoVkPVTWw6wxmha80bKTr"
+    b"HJAqKQUbFUcYN767pHTStLcC+a2C38Fe+1vKhwRiEeaz/E4sVtg+LBvyIfvCjSrGNV5Gcadsp9RVyS+4wn0M0wkFMXpZil"
+    b"nyQZDuLc4N6JNMbyxbIGyIJIvpKht9RhQBZPZZLnMBXOozjhXIIIswTmFzqppcyBgi804ayaq2jk0Q3uAlglO7dw5c9t+X"
+    b"nLGQPeNCAwISRJnqU9qAZA0DHEKHiKMnDBz1PKBRStj03yonATgz5rOLIG7d7waQc2omWSLdBO+1KchLg045yc/3eHE6dn"
+    b"7ZCTo7qrI4FapWN81tIXhMuAgzXIEtHzM2VlAt2fLqXrId9EL540MaPWGBMXk8KTvQD3Ddkz5e3N5c1VgevED+G65rCJOq"
+    b"57D8zJOpgTNTAHkTSyee5vnZ+O7mr7ZW+ngZG/kOXFnXDvosR74jS8J3fjPXE63pMNvCfqeK/qpt+F+t7sMRYRhmvWElbR"
+    b"ZMklGkeIfAddZfJK5FC35gT8kC28PwNCNEX9ZSiievTgFCwBvJbZ8GNwAleiUq7+DlAhMIpVUMFwwSixBb1XRRc1k41MPf"
+    b"G78cTNn4gn9mOXAkS8RFg5oV4vHChD8MIiyo6M4C1ACtr7TpM8BVIDJ9v8d1PSDRc9L/ARc0If4Z7jGPd0oMwzQk5KqJ6o"
+    b"OBzwWQasgB9BOqJEOvKHkI6oJzg2+VSwI96CnYzbPryTNACPeAfwyGMBj6gCHilNGn/yvVrpcxQ0Pq1akG3JIHqJkkqs81"
+    b"Lx5oQEniSU+D/yy+1Fugww7bY0DmsqM71qj5Dic+mORDuIa9G8EzuFhi9Kg9vjERmfLCni/h+Cy3hn+11EptuJ//sdsMap"
+    b"IpmfKhK7ThVVQJesgK6fb2/kSJ8qkl8XPuZNP2boUBwsMqmzcXsFdEOWHtdVE8ejrzxx655wBYWJY1HYH9BSI0vFeyDriJ"
+    b"6aOAVj7e2piaMx1u6emp57R2AsuQ9j6f642N1ay5rnu3prcldvTfApFj4lsW/27jwTV+2eiYPdMz2X9hst3kV5tJODCUPp"
+    b"kkCuT9s5as3ZSVu7A5cXs4MiXLKeJqmfYmB48j1HQRBtOBqpX+GFaOmnaRacxL/XtCF1/ots1XT3s5ZVGWKTPTNaVGY0VK"
+    b"2rWI5WnpTK4UOdxacr9d5PTXoWpoNo5hVBmJY7eUWlldBamCbWof9vKthW5NkkJQGYTGFKe1qxPPse0jk33sFZQOlAwWKK"
+    b"Pe1O5+PV5VU3U690KeuQHRCT0TQbYj6U5dFU/XXLSY1Ou9W1Ezu0kxPn8Zf8gNtiHrS1Dm28/rGqResP7p9q7/5/6aJqcz"
+    b"Q25yT4ppmarcMTSiLm82cURHVBf3VTVTvqtNYqW/C7eqta6l/cYdW2/5/ts55SF3FMUnM6jC386hnfVXbGt1oSTZD81FxX"
+    b"RomRLVlaW9m5AMAL5BGdPiuMywRMzDiuGHnOQPZh3bDcxaTttgsaElvUJt5qRWnvbZHWi5bLKNwoOjVPkSE/cl6t1PJ7SE"
+    b"GVok02ijaBmo3MAHIP52W0jtVLxJie99dxRacGoHsT+ug4K6JGvtdRuAy73AxLKGhz8MmHNisoPPpBgHqlc8SYCCWWqh1x"
+    b"GEzkvQrZRyNGZMVQn92PHs850Ir9LipP5ev5oCfDnloCERGKeDpAJ8maz2n7nMy0RlGcO4braCpjR7AN+HS1SOS1IW90Gv"
+    b"lpP7J9Wy6LEzcGmuWyOG1jgIPWjmJZ/MDOAPOqlcrih7YGqpWyOH1rALOCc162Dlt0AGM0btH5dyqq9O8xfMxzBlPMa1rW"
+    b"r+KYHYUsRlZqkEr9Kk6uX2W1fs1PSGm1qZ79eqCc1Qfcxw/OcHL/QEfUTzrhkVe59S13OhgvL7Lf1RQ/HJI7fzhkLoEv47"
+    b"m3NMS4/huh7BBWrDfZ46xMgJGj5uQxeAAMfepqq9dNGQMaJz2ykrPR7X/Ocdwa8SbRb+Vntp4Vd6CrFSSGvmhjl81rb4qQ"
+    b"UInZWSGFGEy/V9CNM3rsqyQru70UA87Hj8DiLSG/A9GV5dLkKZL1ChGSHVwzyShEsG68jDB1dg+HyIcDbqApQys1b+2Q3n"
+    b"OEulSHL1pqHD19pDhKdADz2VGt8mwdHS94rvVrCm/mP5lBYohROimq23ys1dJGDLELtPXA/dYnE2gAX8BzDxLzeOxMnmQF"
+    b"3QEwlSgSoGv8AABzbwJkjYcCaMutdGsBih4nfeJKZBnKrJLvAIMEJjM0SAwIXxKCGWdg7YCiBY4rkGQBxuxB33as3vhdVM"
+    b"YgSl+Kr0Cb7hDCnQyikdQ7h3YQCbtx8xpG9s2xSaQjZwi9ofTXB4sBI5Q3B8LsaQh8R0LHDi4NObDuH+17a9CzCmQH7wHx"
+    b"DifwcE9jbNOx9UG0yViAesgMwWNgaY7s+gIMQ77lwOYnk7kSxqsMRVv8D3NQCvo="
+)
+
+def distlib_license(resource):
+    """Locate the original license in package files or pip wheel metadata."""
+    from importlib import metadata
+    import base64,zlib
+    try:
+        return (resource/'LICENSE.txt').read_bytes()
+    except OSError:
+        pass
+    try:
+        distribution=metadata.distribution('pip')
+        for path in distribution.files or ():
+            if path.name.lower() in ('license.txt','license') and 'distlib' in path.parts:
+                try:return Path(distribution.locate_file(path)).read_bytes()
+                except OSError:continue
+    except (metadata.PackageNotFoundError,OSError):
+        pass
+    return zlib.decompress(base64.b64decode(_DISTLIB_LICENSE))
+
 def make_launcher_bytes():
     """Use pip's redistribution-licensed GUI launcher and documented relative shebang."""
     import struct,zipfile
@@ -143,7 +227,7 @@ runpy.run_path(str(base / 'nox.py'), run_name='__main__')
     script=io.BytesIO()
     with zipfile.ZipFile(script,'w',compression=zipfile.ZIP_DEFLATED) as z:
         z.writestr('__main__.py',entry)
-        z.writestr('LICENSE-distlib.txt',(resource/'LICENSE.txt').read_bytes())
+        z.writestr('LICENSE-distlib.txt',distlib_license(resource))
     return stub+br'#!<launcher_dir>\.venv\Scripts\pythonw.exe'+b'\n'+script.getvalue()
 
 def build_windows_launcher(base):

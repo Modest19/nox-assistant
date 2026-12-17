@@ -40,3 +40,30 @@ class NewCommands(unittest.TestCase):
             self.assertIsNone(z.testzip())
             self.assertIn('LICENSE-distlib.txt',z.namelist())
             compile(z.read('__main__.py'),'__main__.py','exec')
+
+    def test_launcher_license_metadata_and_fallback(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch,Mock
+        from importlib import metadata
+        import pip._vendor.distlib as distlib
+        original=Path(distlib.__file__).parent/'LICENSE.txt'
+        expected=nox.distlib_license(original.parent)
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            resource=root/'pip'/'_vendor'/'distlib'
+            resource.mkdir(parents=True)
+            meta=Path('pip-25.0.1.dist-info/licenses/src/pip/_vendor/distlib/LICENSE.txt')
+            (root/meta).parent.mkdir(parents=True)
+            (root/meta).write_bytes(expected)
+            stub=Path(distlib.__file__).parent/'w64.exe'
+            (resource/'w64.exe').write_bytes(stub.read_bytes())
+            wheel=Mock(files=[meta])
+            wheel.locate_file.side_effect=lambda p:root/p
+            with patch.object(distlib,'__file__',str(resource/'__init__.py')),patch('importlib.metadata.distribution',return_value=wheel):
+                with zipfile.ZipFile(io.BytesIO(nox.make_launcher_bytes())) as z:
+                    self.assertEqual(z.read('LICENSE-distlib.txt'),expected)
+            # Even without wheel metadata, a complete copy of the license is included.
+            with patch.object(distlib,'__file__',str(resource/'__init__.py')),patch('importlib.metadata.distribution',side_effect=metadata.PackageNotFoundError):
+                with zipfile.ZipFile(io.BytesIO(nox.make_launcher_bytes())) as z:
+                    self.assertEqual(z.read('LICENSE-distlib.txt'),expected)
