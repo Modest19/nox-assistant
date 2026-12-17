@@ -59,7 +59,7 @@ def _legacy_route(raw, custom_aliases=()):
     s = re.sub(r'\s+пожалуйста$', '', s)
     if not s: return Intent('empty')
     if APP_ALIASES.get(s) in ('youtube','google'): return Intent('app',APP_ALIASES[s])
-    if s in ('привет', 'здравствуй', 'доброе утро', 'добрый день', 'добрый вечер'):
+    if s in ('привет', 'здравствуй', 'здравствуйте', 'здорово', 'здарова', 'здорово брат', 'здаров', 'дарова', 'дарова брат', 'даров', 'здоров', 'здравия', 'хай', 'хеллоу', 'доброе утро', 'добрый день', 'добрый вечер'):
         return Intent('greet')
     if s in ('что ты умеешь', 'помощь', 'покажи команды', 'список команд', 'команды'):
         return Intent('help')
@@ -329,7 +329,40 @@ BRAIN_ALLOWED=frozenset({'app','custom_app','time','date','battery','system_stat
 BRAIN_SCHEMA={'type':'object','properties':{'kind':{'type':'string','enum':['answer','command']},
     'text':{'type':'string','maxLength':700}},'required':['kind','text'],'additionalProperties':False}
 
-def brain_result(raw,custom_aliases=()):
+def command_evidence(user_text,intent,custom_aliases=()):
+    """A model proposal needs a matching intent signal in the current request."""
+    s=clean_command(user_text)
+    source=route(user_text,custom_aliases)
+    if source==intent:return True
+    if not s or len(s.split())<2 or re.match(r'^не\b',s):return False
+    # Ground the type of action in the actual user utterance, not old chat/examples.
+    cues={
+        'app':r'\b(?:откро\w*|запус\w*|включ\w*|зай\w*|перей\w*|хочу открыть|покаж\w*)\b',
+        'custom_app':r'\b(?:откро\w*|запус\w*|включ\w*|зай\w*)\b',
+        'time':r'\b(?:врем\w*|час\w*)\b',
+        'date':r'\b(?:дат\w*|число|день недели)\b',
+        'battery':r'\b(?:заряд\w*|батаре\w*|аккумулятор\w*)\b',
+        'system_status':r'\b(?:нагруз\w*|оператив\w*|процессор\w*|памяти|ресурс\w*)\b',
+        'volume_get':r'\b(?:громкост\w*|звук\w*)\b',
+        'volume_set':r'\b(?:громкост\w*|звук\w*|громче|тише)\b',
+        'volume_delta':r'\b(?:громкост\w*|звук\w*|громче|тише)\b',
+        'media':r'\b(?:музык\w*|песн\w*|трек\w*|звук\w*|громкост\w*|пауз\w*|громче|тише|воспроизвед\w*)\b',
+        'timer':r'\b(?:таймер\w*|засек\w*|отсчита\w*|минут\w*|секунд\w*)\b',
+        'reminder':r'\b(?:напом\w*|напомин\w*)\b',
+        'search':r'\b(?:най\w*|поищ\w*|ищ\w*|поиск\w*|файл\w*)\b',
+        'web_search':r'\b(?:загуг\w*|погуг\w*|най\w*|поищ\w*|ищ\w*|поиск\w*|интернет\w*)\b',
+        'youtube_search':r'\b(?:ютуб\w*|ютюб\w*|ютьюб\w*|youtube|видос\w*|видео|музык\w*|песн\w*)\b',
+        'calculate':r'\b(?:посчит\w*|вычисл\w*|реши\w*|плюс|минус|умнож\w*|дели\w*|сколько будет)\b',
+    }
+    clue=cues.get(intent.action)
+    if not clue or not re.search(clue,s):return False
+    if intent.action in ('app','custom_app','volume_set','volume_delta','media','timer','reminder','search','web_search','youtube_search'):
+        # Mere mention of music, a program or a file is not a request to act.
+        request=r'\b(?:откро\w*|запус\w*|включ\w*|выключ\w*|отключ\w*|зай\w*|перей\w*|най\w*|поищ\w*|ищ\w*|загуг\w*|погуг\w*|покаж\w*|сдела\w*|постав\w*|установ\w*|измени\w*|убав\w*|прибав\w*|увелич\w*|уменьш\w*|переключ\w*|продолж\w*|напом\w*|засек\w*|отсчита\w*|хочу|нужно|надо|послуша\w*|посмотр\w*|громче|тише)\b'
+        return bool(re.search(request,s))
+    return True
+
+def brain_result(raw,custom_aliases=(),user_text=None):
     """Interpret one strict JSON result; generated text is never a shell command."""
     import json
     if not isinstance(raw,str) or len(raw)>6000:raise ValueError('Некорректный ответ модели')
@@ -344,6 +377,8 @@ def brain_result(raw,custom_aliases=()):
     if obj['kind']=='command' and len(text)<=350:
         parsed=route(text,custom_aliases)
         if parsed.action in BRAIN_ALLOWED:
+            if user_text is not None and not command_evidence(user_text,parsed,custom_aliases):
+                return Intent('brain_answer','Я не совсем понял, что ты имел в виду. Повтори, пожалуйста.')
             return Intent('ask_confirm_brain',(parsed,text))
     raise ValueError('Модель предложила неподдерживаемую команду. Ничего не выполнено.')
 
@@ -355,10 +390,9 @@ def brain_messages(text,history=(),custom_aliases=(),last_reply=''):
         'Ты не имеешь доступа к файлам, интернету или Windows напрямую. Не утверждай, что уже выполнил действие. '
         'Возвращай строго JSON: {"kind":"answer","text":"ответ"} для вопроса или разговора. '
         'Если пользователь явно хочет выполнить поддерживаемую задачу, верни {"kind":"command","text":"одна понятная команда"}. '
-        'Допустимые примеры команд: открой ютуб; открой калькулятор; открой блокнот; открой браузер; '
-        'открой документы; найди файл механика; найди на ютубе музыку; загугли погоду в Минске; '
-        'поставь таймер на пять минут; громкость на 40 процентов; сделай тише; следующая песня; '
-        'сколько сейчас времени; заряд батареи; покажи состояние системы; посчитай 12 + 5. '
+        'Команды могут открывать приложения, искать файлы и сайты, менять громкость, управлять музыкой и таймерами, сообщать время, заряд и нагрузку, считать примеры. '
+        'НЕ придумывай действие из отдельных слов, приветствий, опечаток или неразборчивой речи. Не повторяй команды из истории, если их не просили в текущей реплике. '
+        'Если пользователь сказал непонятное отдельное слово, спроси, что он имел в виду. Приветствие требует только приветствия. '
         'Не предлагай команды CMD, PowerShell, удаления, выключения или установки программ. Не передавай секреты. '
         'Если намерение неясно, задай один уточняющий вопрос через answer. Обычный ответ — 1–3 коротких предложения.'
     )
@@ -472,3 +506,23 @@ class VoiceDialogue:
         elif not self.waiting and now>=self.deadline:
             self.stop();return 'expired'
         return None
+
+
+def greeting_alternative(text,alternatives):
+    if route(text).action!='unknown' or len(clean_command(text).split())>2:return text
+    greetings=[x for x in alternatives if route(x).action=='greet']
+    if not greetings:return text
+    wake,_=strip_wake(text)
+    _,greeting=strip_wake(greetings[0])
+    return ('нокс '+greeting) if wake else greeting
+
+def refined_speech(original,candidate):
+    """Use a plausible local second-pass transcription without inventing activation."""
+    wake,rest=strip_wake(original)
+    _,new=strip_wake(candidate)
+    if not new or len(new)>350:return original,False
+    if len(new.split())>max(5,2*len(rest.split())+3):return original,False
+    old_intent=route(rest);new_intent=route(new)
+    if new_intent.action in ('screenshot','lock','update','mic_off') and new_intent!=old_intent:return original,False
+    result=('нокс '+new) if wake else new
+    return result,normalize(result)!=normalize(original)

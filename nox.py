@@ -8,10 +8,11 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
 from core import (Conversation, WakeGate, VoiceDialogue, DIALOGUE_TIMEOUT, DIALOGUE_STOP, normalize, route, strip_wake, APP_NAMES, Intent,
-                  speech_alternatives, grammar_phrases, speech_proposal, clean_command, learned_app, format_duration, BRAIN_MODELS, BRAIN_SCHEMA, brain_result, brain_messages)
+                  speech_alternatives, grammar_phrases, speech_proposal, clean_command, learned_app, format_duration, BRAIN_MODELS, BRAIN_SCHEMA, BRAIN_ALLOWED, brain_result, brain_messages, command_evidence, refined_speech, greeting_alternative)
 from urllib.parse import quote_plus
 import updater
 import setup_voice as voices
+import setup_model as speech_models
 from orb import DigitalOrb
 
 BASE=Path(__file__).resolve().parent
@@ -20,7 +21,7 @@ MODEL=BASE/'models'/'vosk-model-small-ru-0.22'
 CONFIG=DATA/'settings.json'
 BG='#101216'; RAIL='#171d19'; PANEL='#1a201d'; PANEL2='#293129'; BORDER='#343c34'; FG='#e8e8dc'; MUTED='#a6afa3'; GOLD='#e7c68b'; GREEN='#9ec6a6'; RED='#ee9b87'
 FONT='Segoe UI' if os.name=='nt' else 'DejaVu Sans'
-DEFAULT={'mic':False,'voice':True,'custom_apps':{},'autostart':False,'animation':True,'animation_fps':60,'interface_scale':'auto','brain_enabled':False,'continuous_dialogue':True,'brain_model':'qwen3:1.7b','wake_profile':None,'voice_id':voices.DEFAULT_VOICE,'speech_aliases':{}}
+DEFAULT={'mic':False,'voice':True,'custom_apps':{},'autostart':False,'animation':True,'animation_fps':60,'interface_scale':'auto','brain_enabled':False,'continuous_dialogue':True,'precise_speech':True,'brain_model':'qwen3:1.7b','wake_profile':None,'voice_id':voices.DEFAULT_VOICE,'speech_aliases':{}}
 HELP=[('Новые команды','Покажи состояние системы · Поставь громкость на 40 процентов · Сколько будет 12 умножить на 17 · Повтори ответ · Открой настройки Нокса'),('Время и состояние','Сколько времени? · Какое сегодня число? · Заряд батареи'),('Программы','Открой калькулятор · Запусти блокнот · Открой YouTube'),('Мультимедиа','Громче · Тише · Выключи звук · Пауза · Следующий трек'),('Таймеры','Таймер на пять минут · Напомни через 10 минут сделать перерыв · Отмени таймеры'),('Поиск','Найди файл механика · Найди на Ютубе музыку · Загугли погоду · Сделай скриншот'),('Управление','Заблокируй компьютер · Отключи микрофон · Покажи команды')]
 KEYS={'volume_up':0xAF,'volume_down':0xAE,'mute_toggle':0xAD,'play_pause':0xB3,'next':0xB0,'previous':0xB1}
 
@@ -32,6 +33,7 @@ def load_config():
         if cfg.get('brain_model') not in BRAIN_MODELS:cfg['brain_model']='qwen3:1.7b'
         cfg['brain_enabled']=cfg.get('brain_enabled') is True
         cfg['continuous_dialogue']=cfg.get('continuous_dialogue') is True
+        cfg['precise_speech']=cfg.get('precise_speech') is True
         if cfg.get('animation_fps') not in (30,60):cfg['animation_fps']=60
         if cfg.get('interface_scale') not in ('auto',90,100,110,125,150):cfg['interface_scale']='auto'
         if not isinstance(cfg.get('custom_apps'),dict): cfg['custom_apps']={}
@@ -393,7 +395,7 @@ class Speaker:
 
 class Listener:
     def __init__(self,events,speaker,profile=None):
-        self.events=events;self.speaker=speaker;self.stop_event=threading.Event();self.thread=None;self.generation=0;self.model=None;self.level=0.;self.profile=profile;self.calibrating=False;self.calib_id=0;self.command_until=0.
+        self.events=events;self.speaker=speaker;self.stop_event=threading.Event();self.thread=None;self.generation=0;self.model=None;self.level=0.;self.profile=profile;self.calibrating=False;self.calib_id=0;self.command_until=0.;self.refiner=None
     def arm_command(self,seconds=12):self.command_until=time.monotonic()+seconds
     def disarm_command(self):self.command_until=0.
     def request_calibration(self):self.calib_id+=1;self.calibrating=True;self.disarm_command()
@@ -414,14 +416,16 @@ class Listener:
             if self.model is None:self.model=Model(str(MODEL))
             if stop.is_set():return
             device=sd.query_devices(None,'input');rate=int(device['default_samplerate'])
+            try:sd.check_input_settings(channels=1,dtype='int16',samplerate=16000);rate=16000
+            except Exception:pass
             def recognizer():
                 rec=KaldiRecognizer(self.model,rate)
                 rec.SetMaxAlternatives(3)
                 return rec
             rec=recognizer();seg=Segmenter(rate);samples=[];calibration_id=-1
-            captured=bytearray();grammar_rec=None
+            captured=bytearray();grammar_rec=None;refining=threading.Event()
             def callback(indata,frames,timing,status):
-                if stop.is_set() or self.speaker.busy.is_set():return
+                if stop.is_set() or self.speaker.busy.is_set() or refining.is_set():return
                 try:q.put_nowait(bytes(indata))
                 except queue.Full:pass
             with sd.RawInputStream(samplerate=rate,blocksize=max(800,int(rate*.075)),dtype='int16',channels=1,callback=callback):
@@ -467,10 +471,33 @@ class Listener:
                     if rec.AcceptWaveform(data):
                         alternatives=speech_alternatives(json.loads(rec.Result()))
                         audio=bytes(captured);captured.clear()
-                        if not alternatives or stop.is_set():continue
-                        text=alternatives[0];guess=''
-                        wake,_=strip_wake(text)
-                        if (wake or time.monotonic()<self.command_until) and route(text).action=='unknown_app':
+                        if stop.is_set():continue
+                        text=alternatives[0] if alternatives else '';guess=''
+                        wake,rest=strip_wake(text)
+                        active=wake or time.monotonic()<self.command_until
+                        original=text
+                        refiner=self.refiner
+                        if active and refiner is not None and (not text or route(text).action in ('unknown','unknown_app')) and (not wake or rest):
+                            refining.set()
+                            try:
+                                refined=refiner.transcribe(audio,rate)
+                                if refined:
+                                    text,changed=refined_speech(text,refined)
+                                    if changed:
+                                        # A new command inferred from questionable input needs one explicit confirmation.
+                                        candidate=route(text)
+                                        if candidate.action in BRAIN_ALLOWED and not command_evidence(original,candidate):
+                                            guess='__whisper_confirm__'
+                            except Exception as e:
+                                self.refiner=None;emit('mic_refiner_error',str(e))
+                            finally:
+                                while not q.empty():
+                                    try:q.get_nowait()
+                                    except queue.Empty:break
+                                rec.Reset();refining.clear()
+                        if not text or stop.is_set():continue
+                        if active and text==original:text=greeting_alternative(text,alternatives[1:])
+                        if not guess and (wake or time.monotonic()<self.command_until) and route(text).action=='unknown_app':
                             # The same small acoustic model, re-decoded only after an uncertain command.
                             # [unk] prevents an unrestricted utterance from being a mandatory app name.
                             try:
@@ -624,14 +651,14 @@ class OllamaCall:
             if event.get('done'):
                 done=True;break
         if not done:raise RuntimeError('Модель не завершила ответ')
-        return brain_result(''.join(pieces),aliases)
+        return brain_result(''.join(pieces),aliases,user_text=text)
 
 class NoxApp:
     def __init__(self,root):
         self.root=root; self.cfg=load_config(); self.events=queue.Queue(); self.gate=WakeGate(); self.speaker=Speaker(self.events,self.cfg['voice_id']); self.listener=Listener(self.events,self.speaker,self.cfg.get('wake_profile'))
         self.mic_on=False; self.mic_ready=False; self.waiting=False; self.timers={}; self.timer_serial=0; self.tray=None; self.tray_ready=False; self.closing=False; self.searching=False; self.conversation=Conversation(); self.updating=False; self.followup=False; self.voice_downloading=False; self.voice_refresh=None; self.last_reply=''; self.last_app=None; self.pending_correction=None; self.update_offer_data=None; self.current_page='home'; self.next_stats=0; self.log_entries=0; self.launcher_building=False
         self.brain_call=None;self.brain_check_call=None;self.brain_pull_call=None;self.brain_reachable=False;self.brain_models=set();self.brain_history=[]
-        self.dialogue=VoiceDialogue();self.reply_seq=0
+        self.dialogue=VoiceDialogue();self.reply_seq=0;self.whisper_setup=False;self.whisper_status='Ожидает запуска микрофона.'
         width,height,dpi=screen_metrics(root)
         self.ui_scale,initial,minimum=layout_metrics(width,height,dpi,self.cfg.get('interface_scale','auto'))
         root.tk.call('tk','scaling',self.ui_scale*96/72)
@@ -1142,12 +1169,38 @@ class NoxApp:
         row=tk.Frame(card,bg=PANEL);row.pack(fill='x',padx=self.px(15),pady=self.px((0,8)))
         self.button(row,'Вкл. / выкл. микрофон',self.toggle_mic,compact=True).pack(side='left')
         self.button(row,'Обучить имя «Нокс»',self.train_name,True,compact=True).pack(side='left',padx=self.px(8))
+        self.precise_var=tk.BooleanVar(value=self.cfg['precise_speech'])
+        row=tk.Frame(card,bg=PANEL);row.pack(fill='x',padx=self.px(15),pady=self.px((0,4)))
+        self.check(row,'Точное распознавание (Whisper)',self.precise_var,self.change_precise_speech).pack(side='left')
+        self.button(row,'Повторить загрузку',self.prepare_precise_speech,compact=True).pack(side='right')
+        self.whisper_label=self.label(card,self.whisper_status,10,MUTED,wraplength=self.px(590),justify='left')
+        self.whisper_label.pack(anchor='w',padx=self.px(15),pady=self.px((0,5)))
         self.calibration_text=self.label(card,'',10,MUTED,wraplength=self.px(630));self.calibration_text.pack(anchor='w',padx=self.px(15),pady=self.px((0,10)))
         card=self.card(pg);card.grid(row=1,column=0,sticky='nsew')
         self.label(card,'Запомненные исправления речи',14,FG,bold=True).pack(anchor='w',padx=self.px(15),pady=self.px((12,3)))
         self.label(card,'Когда Нокс предлагает программу, нажми «Запомнить и открыть». Исправления остаются только на ноутбуке.',10,MUTED,wraplength=self.px(600),justify='left').pack(anchor='w',padx=self.px(15),pady=self.px((0,8)))
         self.corrections_list=self.listbox(card,height=4);self.corrections_list.pack(fill='both',expand=True,padx=self.px(15),pady=self.px((0,9)))
         self.button(card,'Удалить исправление',self.remove_correction,compact=True).pack(anchor='w',padx=self.px(15),pady=self.px((0,12)))
+
+    def set_whisper_status(self,text,color=MUTED):
+        self.whisper_status=text
+        self.whisper_label.configure(text=text,fg=color)
+
+    def prepare_precise_speech(self):
+        if not self.cfg['precise_speech'] or self.whisper_setup or self.listener.refiner is not None:return
+        self.whisper_setup=True;self.set_whisper_status('Подготовка точного распознавания…')
+        def work():
+            try:
+                refiner=speech_models.prepare_whisper(lambda text:self.events.put(('whisper_status',text)))
+                self.events.put(('whisper_ready',refiner))
+            except Exception as exc:self.events.put(('whisper_error',str(exc)))
+        threading.Thread(target=work,daemon=True,name='whisper-setup').start()
+
+    def change_precise_speech(self):
+        self.cfg['precise_speech']=bool(self.precise_var.get());self.persist()
+        if self.cfg['precise_speech']:self.prepare_precise_speech()
+        else:
+            self.listener.refiner=None;self.set_whisper_status('Используется лёгкое распознавание Vosk.')
 
     def train_name(self):
         self.end_dialogue();self.gate.cancel();self.conversation.clear();self.clear_clarification();self.listener.request_calibration()
@@ -1350,6 +1403,7 @@ class NoxApp:
         if self.mic_on:return
         if self.listener.start():
             self.mic_on=True;self.mic_ready=False;self.cfg['mic']=True;self.persist()
+            self.prepare_precise_speech()
             self.mic_button.configure(text='Микрофон: вкл');self.status.configure(text='Подключение…')
         else:self.log('Система','Микрофон ещё отключается. Попробуй через секунду.')
 
@@ -1448,6 +1502,8 @@ class NoxApp:
         if learned:
             self.conversation.clear();intent=learned
         else:intent=self.conversation.handle(text,aliases)
+        if guess=='__whisper_confirm__' and intent.action in BRAIN_ALLOWED:
+            intent=self.conversation.propose_brain(Intent('ask_confirm_brain',(intent,text)))
         if intent.action=='ask_confirm_app' and pending and pending.action=='ask_confirm_app':
             self.pending_correction=old_correction
         if alternatives is not None and intent.action=='unknown_app':
@@ -1458,6 +1514,8 @@ class NoxApp:
             self.reply('Для этой команды сначала позови меня по имени.')
             self.dialogue.answered();return
         if intent.action in ('unknown','unknown_app') and self.cfg.get('brain_enabled',False):
+            if voice and not self.brain_history and len(clean_command(text).split())==1 and clean_command(text) not in ('почему','зачем','как','что','продолжай'):
+                self.reply(f'Я услышал «{text}». Повтори, пожалуйста.');self.dialogue.answered();return
             self.start_brain(text);return
         if intent.action.startswith('ask_'):self.clarification_controls(intent);self.page('home')
         before=self.reply_seq
@@ -1757,8 +1815,20 @@ class NoxApp:
                         self.status.configure(text='Слушаю команду');self.root.bell()
                     elif mode=='command':
                         self.listener.disarm_command();self.handle(cmd,alternatives,guess,continued=continued)
+                elif k=='mic_refiner_error':self.set_whisper_status('Whisper недоступен. Используется Vosk. Можно повторить загрузку.',RED)
                 elif k=='mic_error':self.log('Система','Микрофон: '+payload);self.disable_mic()
                 elif k=='mic_stopped':self.disable_mic()
+            elif k=='whisper_status':
+                if self.cfg['precise_speech']:self.set_whisper_status(v)
+            elif k=='whisper_ready':
+                self.whisper_setup=False
+                if self.cfg['precise_speech']:
+                    self.listener.refiner=v;self.set_whisper_status('● Whisper готов · локальное уточнение речи',GREEN)
+            elif k=='whisper_error':
+                self.whisper_setup=False
+                if self.cfg['precise_speech']:
+                    self.set_whisper_status('Whisper не загрузился. Vosk работает; нажми «Повторить загрузку».',RED)
+                    self.log('Система','Точное распознавание: '+v[:250])
             elif k=='brain_checked':
                 call,models,error=v
                 if call is not self.brain_check_call:continue
