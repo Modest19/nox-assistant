@@ -1,0 +1,10 @@
+.venv/
+models/
+assets/orb-atlas.png
+__pycache__/
+*.pyc
+.nox-update-*/
+.nox-backup-*/
+*.nox-tmp
+settings.json
+error.log

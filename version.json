@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "version": "0.4.0",
+  "notes": "Понимание разных формулировок, уточняющие вопросы, интернет-поиск и обновления из GitHub по кнопке.",
+  "files": {
+    "README.md": "ab0c8c11f46fd9ba590caaf1e37551f62cf3756e5ced5f2699dd5b7c4666c6ac",
+    "build_orb.py": "a303a3a98edffbf529911daf1b952f46fc137e526a6dcffa4ee1e085e1989d17",
+    "core.py": "496a8c58d938a0e5730872fba3f60cfa9c82af9249b7cf8b4861a060b09885d7",
+    "install.cmd": "12dab3c48029f119d1f1bfb7c3207f70a6576600e461f0ed407c57ab93eb61dc",
+    "nox.py": "6e582e6920116eeabb7a3da950d176920566443c57193bfc4fbd6d2d2f2cf7f5",
+    "orb.py": "b9ad866a5c8dd66e90ef12ab1bfe10c56e3c402eea6f99733a56a6c6a978da4a",
+    "requirements.txt": "2aa6898dc2284f34df972cecadb4f96ffa251c5415f3a0db85ee8b334a3f0b80",
+    "setup_model.py": "60ee7f85b9a7bc2561d13afc86cd069aec5bc8449a3adabc6d40b6b48151b94d",
+    "setup_voice.py": "71b5847b11d82c989c7f55b962195a04d479c8ef2ab4902c10e0f14b35e72345",
+    "start.cmd": "7f684cd6bec0f5e8fd5f35c51329b7da962222047910af0edcd4057e7144a440",
+    "updater.py": "0410034f07eacb183a72c75ebaa53042ce7e4c77a70d409208cc0d711eb92bf4",
+    "wake.py": "f5940d57cfd3c8db00cc478cc3eb7f8c4abe57feabebfcd5e4350f693a754313"
+  }
+}

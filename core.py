@@ -1,0 +1,241 @@
+"""Pure command routing. New intents can be added here without changing the UI."""
+from dataclasses import dataclass
+import re
+import time
+
+@dataclass(frozen=True)
+class Intent:
+    action: str
+    value: str | int | tuple | None = None
+
+WAKE_ALIASES = {'нокс', 'ногс', 'nox', 'нокc', 'нокcа', 'нокса', 'ноксик', 'нок', 'нокс с', 'но кс', 'нок с', 'ног с'}
+
+def normalize(text: str) -> str:
+    return ' '.join(text.lower().replace('ё', 'е').strip().split())
+
+def strip_wake(text: str):
+    s = normalize(text).strip(' ,.!?')
+    if not s:
+        return False, ''
+    for name in sorted(WAKE_ALIASES,key=len,reverse=True):
+        match=re.match(r'^'+re.escape(name)+r'(?=$|[ ,.:!?])',s)
+        if match:return True,s[match.end():].strip(' ,.:!?')
+    return False, s
+
+NUMBERS = {'ноль':0,'один':1,'одна':1,'одну':1,'два':2,'две':2,'три':3,'четыре':4,'пять':5,'шесть':6,'семь':7,'восемь':8,'девять':9,'десять':10,'одиннадцать':11,'двенадцать':12,'тринадцать':13,'четырнадцать':14,'пятнадцать':15,'шестнадцать':16,'семнадцать':17,'восемнадцать':18,'девятнадцать':19,'двадцать':20,'тридцать':30,'сорок':40,'пятьдесят':50,'шестьдесят':60,'семьдесят':70,'восемьдесят':80,'девяносто':90,'сто':100,'полторы':1.5,'полтора':1.5,'пол':0.5}
+
+def parse_duration(s):
+    # Compound durations: два часа тридцать минут, 5 минут, пол минуты.
+    s = normalize(s)
+    num_words='|'.join(sorted(NUMBERS,key=len,reverse=True))
+    part=re.compile(rf'(?:(\d+(?:[.,]\d+)?)|((?:{num_words})(?:\s+(?:{num_words})){{0,3}}))\s+(секунд\w*|минут\w*|час\w*)\b')
+    total=0.0
+    pos=0
+    while pos < len(s):
+        match=part.match(s,pos)
+        if not match: return None
+        number, words, unit=match.groups()
+        n=float(number.replace(',','.')) if number else sum(NUMBERS[w] for w in words.split())
+        total+=n*(3600 if unit.startswith('час') else 60 if unit.startswith('минут') else 1)
+        pos=match.end()
+        while pos<len(s) and s[pos].isspace(): pos+=1
+    if not 1<=total<=86400: return None
+    return int(total)
+
+APP_ALIASES = {
+    'калькулятор':'calculator', 'блокнот':'notepad', 'проводник':'explorer',
+    'браузер':'browser', 'настройки':'settings', 'диспетчер задач':'taskmgr',
+    'папку загрузок':'downloads', 'загрузки':'downloads', 'документы':'documents',
+    'ютуб':'youtube', 'youtube':'youtube', 'ютюб':'youtube', 'ютьюб':'youtube', 'ю туб':'youtube', 'ю тьюб':'youtube', 'ютубчик':'youtube', 'гугл':'google', 'google':'google',
+    'рабочий стол':'desktop', 'рисование':'paint', 'паинт':'paint',
+}
+
+def _legacy_route(raw, custom_aliases=()):
+    _, s = strip_wake(raw)
+    s = normalize(s).strip(' ,.!?')
+    s = re.sub(r'^(?:пожалуйста\s+|можешь\s+)', '', s)
+    s = re.sub(r'\s+пожалуйста$', '', s)
+    if not s: return Intent('empty')
+    if APP_ALIASES.get(s) in ('youtube','google'): return Intent('app',APP_ALIASES[s])
+    if s in ('привет', 'здравствуй', 'доброе утро', 'добрый день', 'добрый вечер'):
+        return Intent('greet')
+    if s in ('что ты умеешь', 'помощь', 'покажи команды', 'список команд', 'команды'):
+        return Intent('help')
+    if s in ('который час','сколько времени','какое время','скажи время','время','сколько сейчас времени','сколько сейчас'):
+        return Intent('time')
+    if s in ('дата','какое сегодня число','какая сегодня дата','какой сегодня день','скажи дату','что сегодня за день'):
+        return Intent('date')
+    if s in ('заряд','батарея','сколько заряда','сколько осталось заряда','какой заряд батареи','уровень заряда','заряд батареи','сколько процентов батареи'):
+        return Intent('battery')
+    if s in ('громче','сделай громче','увеличь громкость','прибавь громкость','подними громкость'):
+        return Intent('media','volume_up')
+    if s in ('тише','сделай тише','уменьши громкость','убавь громкость','понизь громкость'):
+        return Intent('media','volume_down')
+    if s in ('выключи звук','отключи звук','без звука','переключи звук','включи звук','mute'):
+        return Intent('media','mute_toggle' if s in ('переключи звук','mute') else 'unmute' if s=='включи звук' else 'mute')
+    if s in ('пауза','поставь на паузу','продолжи музыку','воспроизведение','продолжи воспроизведение','пауза музыка','играй','воспроизведи'):
+        return Intent('media','play_pause')
+    if s in ('следующий трек','следующая песня','переключи трек','следующая композиция'):
+        return Intent('media','next')
+    if s in ('предыдущий трек','предыдущая песня','назад трек','предыдущая композиция'):
+        return Intent('media','previous')
+    if s in ('сделай скриншот','снимок экрана','сделай снимок экрана','скриншот'):
+        return Intent('screenshot')
+    if s in ('заблокируй компьютер','заблокируй ноутбук','заблокируй экран','заблокируй комп','заблокируй компудахтер'):
+        return Intent('lock')
+    if s in ('отключи микрофон','выключи микрофон','не слушай','перестань слушать'):
+        return Intent('mic_off')
+    if s in ('отмени таймеры','отмени все таймеры','сбрось таймеры','отмени таймер'):
+        return Intent('cancel_timers')
+    if s in ('сколько таймеров','покажи таймеры','какие таймеры','таймеры'):
+        return Intent('list_timers')
+    timer = re.match(r'^(?:(?:поставь|запусти|установи)\s+)?таймер\s+(?:на\s+)?(.+)$',s)
+    if timer:
+        seconds = parse_duration(timer.group(1))
+        return Intent('timer', seconds) if seconds else Intent('bad_timer')
+    rem = re.match(r'^напомни(?:\s+мне)?\s+через\s+(.+?)\s+((?:секунд|минут|час)\w*)(?:\s+(.+))?$',s)
+    if rem:
+        seconds = parse_duration(rem.group(1)+' '+rem.group(2))
+        return Intent('reminder',(seconds, rem.group(3) or 'Напоминание')) if seconds else Intent('bad_timer')
+    search = re.match(r'^(?:найди|поищи)\s+(?:файл\s+)?(.+)$',s)
+    if search:
+        return Intent('search',search.group(1).strip())
+    app = re.match(r'^(?:открой|открыть|открои|открывай|запусти|запустить|включи|включить|зайди на|перейди на)\s+(.+)$',s)
+    if app:
+        target = re.sub(r'^(?:сайт|приложение)\s+','',app.group(1).strip())
+        if target in APP_ALIASES: return Intent('app',APP_ALIASES[target])
+        if target in custom_aliases: return Intent('custom_app',target)
+        return Intent('unknown_app',target)
+    return Intent('unknown')
+
+# Natural phrasing is resolved locally; no external model or network is needed.
+def clean_command(text):
+    _, s = strip_wake(text)
+    s = re.sub(r'[!?:;]+|,(?!\d)', ' ', s).strip(' .')
+    # Do not strip punctuation within numeric timer values.
+    if re.search(r'\d[.,]\d', text): s = strip_wake(text)[1].strip(' ,.!?')
+    s = re.sub(r'^(?:(?:ну|слушай|пожалуйста|давай|а|ты|можешь|мог бы|не мог бы|не можешь ли|будь добр|мне)\s+)+', '', s)
+    s = re.sub(r'\bпожалуйста\b', '', s)
+    return normalize(s).strip(' ,.!?')
+
+OPEN = r'(?:открой|открои|открыть|открывай|запусти|запустить|включи|включить|зайди|зайдем|перейди|перейдем|покажи|откроешь|запустишь)'
+TARGETS = {
+    **APP_ALIASES, 'веб браузер':'browser','интернет':'browser',
+    'ютубе':'youtube','ютюбе':'youtube','ютьюбе':'youtube','ютуба':'youtube',
+    'youtube com':'youtube','гугле':'google','гугл поиск':'google',
+    'калькулятора':'calculator','калькуляторчик':'calculator','калькуляторе':'calculator',
+    'блокнота':'notepad','блокнотик':'notepad','блокноте':'notepad',
+    'проводнике':'explorer','проводника':'explorer','файловый менеджер':'explorer',
+    'диспетчере задач':'taskmgr','диспетчера задач':'taskmgr',
+    'папку с загрузками':'downloads','папку загрузка':'downloads','папку документы':'documents',
+    'настройки виндовс':'settings','настройки windows':'settings','настройки компьютера':'settings',
+    'рабочем столе':'desktop','папку документов':'documents','мои документы':'documents',
+}
+def target_key(s):
+    return re.sub(r'^(?:(?:мне|на|в|во|сайт|сайтик|приложение|программу|страницу)\s+)+','',s).strip()
+
+def resolve_app(target, custom_aliases):
+    target=target_key(target)
+    if target in TARGETS:return Intent('app',TARGETS[target])
+    if target in custom_aliases:return Intent('custom_app',target)
+    return Intent('unknown_app',target)
+
+def route(raw, custom_aliases=()):
+    s=clean_command(raw)
+    s=re.sub(r'^(?:скажи|подскажи) (?:мне )?(?=сколько |какой |какая |какое |который )','',s)
+    if not s:return Intent('empty')
+    # Negation must not become an affirmative command.
+    if re.match(r'^(?:не|отмена|передумал|не надо)\b',s):
+        return Intent('cancel')
+    if s in ('спасибо','благодарю','спасибочки','спасибо тебе','отлично','круто'):
+        return Intent('thanks')
+    if s in ('как дела','как ты','как ты там','ты тут','ты на связи','слышишь меня','ты меня слышишь'):
+        return Intent('status')
+    if re.fullmatch(r'(?:кто ты|как тебя зовут|что ты такое)',s):return Intent('identity')
+    if re.fullmatch(r'(?:проверь|проверить|есть ли|покажи) (?:новые )?обновления|обновления|обновись',s):return Intent('update')
+    # Explicit search scopes precede open-app and old file-search rules.
+    q=re.fullmatch(r'(?:найди|поищи|поискать|найти|загугли|загуглить|погугли|ищи|посмотри|включи|поставь) (?:мне )?(?:на|в) (?:ютубе|ютюбе|ютьюбе|ютуб|youtube) (.+)',s)
+    if q:return Intent('youtube_search',q[1])
+    q=re.fullmatch(r'(?:найди|поищи|ищи|посмотри|включи|поставь) (?:мне )?(.+?) (?:на|в) (?:ютубе|ютюбе|ютьюбе|ютуб|youtube)',s)
+    if q:return Intent('youtube_search',q[1])
+    q=re.fullmatch(r'(?:загугли|загуглить|погугли|погуглить) (?:мне )?(.+)',s)
+    if q:return Intent('web_search',q[1])
+    q=re.fullmatch(r'(?:найди|поищи|ищи|посмотри|проверь) (?:мне )?(?:(?:в интернете|в сети|в гугле|в google|через гугл) (.+)|(.+?) (?:в интернете|в сети|в гугле|в google))',s)
+    if q:return Intent('web_search',q[1] or q[2])
+    q=re.fullmatch(r'(?:найди|поищи|ищи|покажи) (?:мне )?(?:файл|документ) (.+)',s)
+    if q:return Intent('search',q[1])
+    if re.fullmatch(r'(?:найди|поищи|ищи|покажи) (?:мне )?(?:файл|документ)',s):return Intent('ask_file')
+    if re.fullmatch(r'(?:загугли|погугли|найди в интернете|поищи в интернете)',s):return Intent('ask_web')
+    if re.fullmatch(r'(?:найди|поищи|включи) (?:мне )?на (?:ютубе|ютуб|youtube)',s):return Intent('ask_youtube')
+    if re.fullmatch(r'(?:сколько|какой|каков) (?:у меня |на ноутбуке |сейчас |еще |у ноутбука |уровень )*(?:заряд\w*|процент\w* (?:заряда|батареи|на батарее)|батаре\w*|аккумулятор\w*)',s) or re.fullmatch(r'сколько (?:еще )?осталось (?:заряда|батареи|процентов)(?: батареи| заряда)?',s):return Intent('battery')
+    if re.fullmatch(r'(?:скажи|покажи|подскажи) (?:мне )?(?:текущее |точное )?время(?: сейчас)?|(?:сколько|который) (?:сейчас )?(?:времени|час)(?: сейчас)?|сколько на часах',s):return Intent('time')
+    if re.fullmatch(r'(?:какая|какое|какой) (?:у нас |сейчас |сегодня )?(?:дата|число|день недели)(?: сегодня| сейчас)?|(?:скажи|подскажи|покажи) (?:мне )?(?:сегодняшнюю |текущую )?дату',s):return Intent('date')
+    if re.fullmatch(r'(?:поставь|установи|запусти|сделай|включи|поставить|засеки|отсчитай) (?:мне )?(?:таймер )?(?:на )?(.+)',s):
+        d=re.fullmatch(r'(?:поставь|установи|запусти|сделай|включи|поставить|засеки|отсчитай) (?:мне )?(?:таймер )?(?:на )?(.+)',s)
+        seconds=parse_duration(d[1])
+        if seconds:return Intent('timer',seconds)
+    if re.fullmatch(r'(?:поставь |установи |запусти |включи |сделай )?(?:мне )?таймер(?: на)?',s):return Intent('ask_timer')
+    if re.fullmatch(r'(?:сделай|сделать|сними|сфотографируй|заскринь) (?:мне )?(?:скрин(?:шот)?(?: экрана)?|снимок экрана|экран)',s):return Intent('screenshot')
+    if re.fullmatch(r'(?:сделай |сделать |прибавь |добавь |увеличь |подними )?(?:звук |громкость )?(?:немного |чуть |чуток )?громче(?: звук| музыку)?|(?:прибавь|добавь|увеличь|подними) (?:немного |чуть )?(?:звук|громкость)',s):return Intent('media','volume_up')
+    if re.fullmatch(r'(?:сделай |сделать |убавь |уменьши |понизь )?(?:звук |громкость )?(?:немного |чуть |чуток )?тише(?: звук| музыку)?|(?:убавь|уменьши|понизь) (?:немного |чуть )?(?:звук|громкость)',s):return Intent('media','volume_down')
+    if re.fullmatch(r'(?:поставь|поставить|останови) (?:музыку|видео|трек)(?: на паузу)?|пауза(?: музыки| видео)?',s):return Intent('media','play_pause')
+    if re.fullmatch(r'(?:переключи|включи|поставь) (?:следующую песню|следующий трек|следующую композицию)',s):return Intent('media','next')
+    # Preserve the existing well-defined commands, including confirmation for lock.
+    old=_legacy_route(s,custom_aliases)
+    if old.action not in ('unknown','unknown_app','search','bad_timer'):return old
+    if old.action=='bad_timer':return old
+    if re.fullmatch(OPEN,s):return Intent('ask_app')
+    app=re.fullmatch(OPEN+r' (.+)',s)
+    if app:return resolve_app(app[1],custom_aliases)
+    if s in TARGETS:return Intent('app',TARGETS[s])
+    if s in custom_aliases:return Intent('custom_app',s)
+    # Ambiguous search request: ask which scope rather than silently searching files.
+    q=re.fullmatch(r'(?:найди|поищи|ищи|найти) (?:мне )?(.+)',s)
+    if q:return Intent('ask_scope',q[1])
+    return old if old.action=='unknown_app' else Intent('unknown')
+
+class Conversation:
+    """Only explicit clarification turns have context, expiring automatically."""
+    def __init__(self,timeout=30):self.timeout=timeout;self.pending=None;self.until=0
+    def clear(self):self.pending=None;self.until=0
+    def handle(self,text,custom_aliases=(),now=None):
+        now=time.monotonic() if now is None else now
+        s=clean_command(text); intent=route(text,custom_aliases)
+        pending=self.pending if now<self.until else None
+        self.clear()
+        if pending and intent.action not in ('cancel','thanks','greet'):
+            action,value=pending.action,pending.value
+            if action=='ask_app' and intent.action=='unknown':
+                intent=resolve_app(s,custom_aliases)
+            elif action=='ask_timer' and intent.action=='unknown':
+                d=parse_duration(s.removeprefix('на '));intent=Intent('timer',d) if d else Intent('bad_timer')
+            elif action in ('ask_file','ask_web','ask_youtube') and intent.action=='unknown':
+                intent=Intent({'ask_file':'search','ask_web':'web_search','ask_youtube':'youtube_search'}[action],s)
+            elif action=='ask_scope':
+                if s in ('файл','файлы','на компьютере','на ноутбуке','в файлах'):intent=Intent('search',value)
+                elif s in ('в интернете','в сети','гугл','гугле'):intent=Intent('web_search',value)
+                elif s in ('на ютубе','ютуб','youtube','на youtube'):intent=Intent('youtube_search',value)
+        if intent.action.startswith('ask_'):
+            self.pending=intent;self.until=now+self.timeout
+        return intent
+
+class WakeGate:
+    """Wake word or manual one-shot activation. No command remains armed after use."""
+    def __init__(self, timeout=12):
+        self.timeout = timeout
+        self.deadline = 0.0
+    def arm(self, now=None):
+        self.deadline=(time.monotonic() if now is None else now)+self.timeout
+    def cancel(self): self.deadline=0.0
+    def active(self, now=None):
+        return (time.monotonic() if now is None else now) < self.deadline
+    def accept(self, text, now=None):
+        now=time.monotonic() if now is None else now
+        wake, rest=strip_wake(text)
+        if wake:
+            if not rest:
+                self.arm(now); return 'armed',''
+            self.cancel(); return 'command',rest
+        if self.active(now) and rest:
+            self.cancel(); return 'command',rest
+        return 'ignored',''
